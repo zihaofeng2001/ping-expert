@@ -59,7 +59,7 @@ def command_event(kind, command, exit_code=None):
 command = os.environ.get("FAKE_COMMAND")
 if command:
     command_event("item.started", command)
-    if os.environ.get("FAKE_CHILD_PID"):  # it also inherits our stdout, the pipe ping-claude reads
+    if os.environ.get("FAKE_CHILD_PID"):  # it also inherits our stdout, the pipe ping-expert reads
         child = subprocess.Popen(["sleep", "30"], start_new_session=True)
         with open(os.environ["FAKE_CHILD_PID"], "w") as f:
             f.write(str(child.pid))
@@ -88,7 +88,7 @@ time.sleep(float(os.environ.get("FAKE_SLEEP", "0")))
 
 with open(os.environ["FAKE_LOG"], "a") as f:
     f.write(json.dumps({"args": args, "prompt": prompt, "cwd": os.getcwd(),
-                        "subagents": os.environ.get("PING_CLAUDE_SUBAGENTS"),
+                        "subagents": os.environ.get("PING_EXPERT_SUBAGENTS"),
                         "start": started, "end": time.time()}) + "\n")
 
 task = prompt.split("Task:\n", 1)[-1].splitlines()[0]

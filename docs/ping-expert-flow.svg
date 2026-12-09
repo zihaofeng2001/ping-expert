@@ -25,14 +25,14 @@
   <rect width="1600" height="900" fill="#faf9f6"/>
 
   <!-- Title -->
-  <text x="60" y="108" font-size="62" font-weight="700" class="mono">ping-claude</text>
-  <text x="60" y="160" font-size="30" class="muted">One read-only Claude advisor for every coding agent you run, plus optional Codex subagents.</text>
+  <text x="60" y="108" font-size="62" font-weight="700" class="mono">ping-expert</text>
+  <text x="60" y="160" font-size="30" class="muted">Read-only Claude (+ optional Carbon) advisors for every coding agent, plus Codex subagents.</text>
 
   <!-- You -->
   <rect class="box" x="60" y="480" width="110" height="90" rx="16"/>
   <text x="115" y="535" font-size="28" font-weight="600" text-anchor="middle">You</text>
   <text x="115" y="602" font-size="17" text-anchor="middle" class="muted">talk to workers,</text>
-  <text x="115" y="625" font-size="17" text-anchor="middle" class="muted">never to Claude</text>
+  <text x="115" y="625" font-size="17" text-anchor="middle" class="muted">never to advisors</text>
 
   <path class="line" d="M170,510 C206,510 194,365 226,365"/>
   <path class="line" d="M170,525 L226,525"/>
@@ -61,11 +61,11 @@
   <!-- The MCP server and its two tools -->
   <text x="500" y="268" class="head">SINGLE-FILE MCP SERVER</text>
   <rect class="box" x="500" y="285" width="270" height="480" rx="20"/>
-  <text x="635" y="328" font-size="24" font-weight="700" text-anchor="middle" class="mono">ping-claude</text>
+  <text x="635" y="328" font-size="24" font-weight="700" text-anchor="middle" class="mono">ping-expert</text>
   <text x="635" y="353" font-size="15" text-anchor="middle" class="muted">one process per agent session</text>
 
   <rect x="525" y="390" width="220" height="60" rx="30" fill="#f1f7ff" stroke="#0969da" stroke-width="2"/>
-  <text x="635" y="427" text-anchor="middle" class="mono call">ask_claude</text>
+  <text x="635" y="427" text-anchor="middle" class="mono call">ask_expert</text>
   <text x="635" y="476" font-size="16" text-anchor="middle" class="muted">when you ask, or on its own at</text>
   <text x="635" y="498" font-size="16" text-anchor="middle" font-weight="600" class="muted">plan · doubt · risk · done</text>
 
@@ -116,6 +116,6 @@
 
   <!-- Footer -->
   <line x1="60" y1="812" x2="1540" y2="812" stroke="#e3e1db" stroke-width="2"/>
-  <text x="60" y="857" font-size="20" class="muted">Claude can't write code  ·  subagents write inside a sandbox  ·  the worker decides and may overrule Claude</text>
-  <text x="1540" y="857" font-size="19" text-anchor="end" class="mono muted">github.com/zihaofeng2001/ping-claude</text>
+  <text x="60" y="857" font-size="20" class="muted">Advisors can't write code  ·  subagents write in a sandbox  ·  the worker decides and may overrule them</text>
+  <text x="1540" y="857" font-size="19" text-anchor="end" class="mono muted">github.com/zihaofeng2001/ping-expert</text>
 </svg>

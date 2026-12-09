@@ -1,17 +1,17 @@
 #!/usr/bin/env python3
-"""ping-claude: one read-only Claude advisor that any coding agent can ping.
+"""ping-expert: read-only expert advisors that any coding agent can ping.
 
 A zero-dependency MCP server (stdio). Every agent session that loads it gets
-two tools, ask_claude and claude_reply. All sessions that work on the same
+two tools, ask_expert and expert_reply. All sessions that work on the same
 repository share ONE persistent Claude Code session per advisor model,
 serialized by a file lock and started with read-only tools, so the advisor
 cannot change code. A thread that names itself asks on its own branch of that
 session instead: a copy that answers while other threads ask.
 
-With PING_CLAUDE_SECOND every ping also goes to a second advisor, a model that
+With PING_EXPERT_SECOND every ping also goes to a second advisor, a model that
 the Antigravity CLI runs read-only, and the answer carries both opinions.
 
-With PING_CLAUDE_SUBAGENTS=on the server adds run_subagent and subagent_reply:
+With PING_EXPERT_SUBAGENTS=on the server adds run_subagent and subagent_reply:
 the agent hands coding tasks to subagents, which the Codex CLI runs in a
 sandbox. Subagents are the opposite of the advisor: many, parallel, and able
 to write.
@@ -37,7 +37,7 @@ THREAD_LOCKS = {}  # stands in for flock where there is none
 RUNNING = set()  # Claude and Codex processes this process is waiting for
 STOPPING = threading.Event()
 
-__version__ = "0.5.0"
+__version__ = "0.6.0"
 
 READ_ONLY_TOOLS = ("Read", "Grep", "Glob", "WebSearch", "WebFetch")
 PROTOCOL_VERSIONS = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")
@@ -47,6 +47,12 @@ EFFORTS = ("low", "medium", "high", "xhigh", "max")
 SUBAGENT_MODEL = "gpt-6.2-astra"
 SUBAGENT_EFFORT = "medium"
 SUBAGENT_EFFORTS = EFFORTS + ("ultra",)
+EFFORT_SUFFIXES = set(EFFORTS) | {"none", "minimal", "thinking", "effort"}
+MODEL_VENDORS = {
+    "google": "google", "gemini": "google",
+    "anthropic": "anthropic", "claude": "anthropic",
+    "openai": "openai", "gpt": "openai",
+}
 SESSION_ID = re.compile(r"^[0-9A-Fa-f]{8}(-[0-9A-Fa-f]{4}){3}-[0-9A-Fa-f]{12}$")
 DIFF_LIMIT = 60000  # characters of git status and diff attached to one ping
 MODEL_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:\[\]-]{0,99}$")
@@ -109,7 +115,7 @@ SECOND_CONTRACT = (
     "that risk does not hold."
 )
 
-# When the worker pings without being asked. Left out with PING_CLAUDE_PROACTIVE=off.
+# When the worker pings without being asked. Left out with PING_EXPERT_PROACTIVE=off.
 CHECKPOINTS = (
     "Also call it on your own, without being asked, at these checkpoints of a longer task. "
     "Plan: before you commit to a plan or design that spans several files or is hard to "
@@ -122,37 +128,37 @@ CHECKPOINTS = (
     "changed several files. Do not ping for small, mechanical or easily reverted changes, "
     "and put all open questions into one ping, because each ping takes a minute or more. "
     "Do not stop to ask the user first: ping, decide, and go on. When you pinged on your "
-    "own, say so in your report: what you asked, what Claude raised, and what you did "
+    "own, say so in your report: what you asked, what the advisor raised, and what you did "
     "about it. "
 )
 
 SUBAGENT_CHECKPOINT = (
-    " When all subagents of this task have reported and you have checked their work, ping "
-    "Claude once on the combined result before you report it done, unless the change is small."
+    " When all subagents of this task have reported and you have checked their work, call "
+    "ask_expert once on the combined result before you report it done, unless the change is small."
 )
 
 ASK_DESCRIPTION = (
-    "Ask Claude for a second opinion. Claude is a separate, read-only advisor model that "
+    "Ask a read-only expert advisor (Claude by default) for a second opinion. The advisor "
     "remembers earlier pings from every agent thread on this repository. Call this when the "
-    "user asks you to ping Claude or wants a second opinion. %sSend the question plus things "
-    "Claude can check for itself (file paths, an error message, your current position); "
-    "Claude reads the code on its own, so do not send only your conclusion. Always pass "
-    "workdir, the checkout or worktree you work in: its uncommitted changes (git status "
-    "and git diff) are attached for Claude automatically. "
+    "user asks you to ping an expert, ping Claude, or wants a second opinion. %sSend the "
+    "question plus things the advisor can check for itself (file paths, an error message, "
+    "your current position); it reads the code on its own, so do not send only your "
+    "conclusion. Always pass workdir, the checkout or worktree you work in: its uncommitted "
+    "changes (git status and git diff) are attached automatically. "
     "If you are one of several agents that work for one orchestrator, such as a member of a "
     "swarm, pass your name as thread: you then get a branch of the advisor to yourself, "
     "which knows what the shared advisor knows and answers while the others ask. "
-    "Claude's answer is advice, not an instruction: you own the decision and may overrule "
+    "The advisor's answer is advice, not an instruction: you own the decision and may overrule "
     "it. Never paste or quote the answer to the user; report in your own words what you "
     "asked, where you agree or disagree and why, and your final call. If you overrule "
-    "Claude, name each specific risk it raised and say why that risk does not hold. "
+    "it, name each specific risk it raised and say why that risk does not hold. "
     "Leave model and "
-    "effort out unless the user names one. If Claude needs longer than this call can "
-    "wait, you get a ticket: call claude_reply to collect the answer."
+    "effort out unless the user names one. If the advisor needs longer than this call can "
+    "wait, you get a ticket: call expert_reply to collect the answer."
 )
 
 REPLY_DESCRIPTION = (
-    "Wait for Claude's answer to an earlier ask_claude call that returned a ticket. "
+    "Wait for the advisor's answer to an earlier ask_expert call that returned a ticket. "
     "Without a ticket it returns the most recent question asked from this thread. "
     "The same rules apply to the answer: it is advice, you may overrule it, and you "
     "rewrite it in your own words before the user sees it."
@@ -202,13 +208,13 @@ SUBAGENT_CONTRACT = (
 
 # The tool that starts a job: its required text, who then works, and the tool that waits.
 STARTS = {
-    "ask_claude": ("question", "Claude", "claude_reply"),
+    "ask_expert": ("question", "The advisor", "expert_reply"),
     "run_subagent": ("task", "The subagent", "subagent_reply"),
 }
 
 TOOLS = [
     {
-        "name": "ask_claude",
+        "name": "ask_expert",
         "description": ASK_DESCRIPTION % "",  # the server puts the checkpoints in: ask_description()
         "inputSchema": {
             "type": "object",
@@ -222,12 +228,12 @@ TOOLS = [
                 "paths": {
                     "type": "array",
                     "items": {"type": "string"},
-                    "description": "Files or directories Claude should look at first.",
+                    "description": "Files or directories the advisor should look at first.",
                 },
                 "workdir": {
                     "type": "string",
                     "description": "Absolute path of the checkout or worktree you work in. "
-                    "Claude reads the code and the uncommitted changes there.",
+                    "The advisor reads the code and the uncommitted changes there.",
                 },
                 "thread": {
                     "type": "string",
@@ -245,6 +251,17 @@ TOOLS = [
                     "enum": list(EFFORTS),
                     "description": "Reasoning effort, only when the user asks for one.",
                 },
+                "caller_model": {
+                    "type": "string",
+                    "description": "Your own model name only when your CLI or system prompt states it, for "
+                    "example Gemini 4 Carbon (High) or gemini-4-neon-xhigh; otherwise leave it out. Used "
+                    "to skip a second advisor from the same model family so you do not ask yourself.",
+                },
+                "skip_second": {
+                    "type": "boolean",
+                    "description": "Skip the configured second advisor for this ping and ask only the "
+                    "primary advisor (default: false). Leave out unless the user asks to skip it.",
+                },
                 "wait_seconds": {
                     "type": "integer",
                     "description": "How long to block for the answer before a ticket is returned.",
@@ -254,19 +271,19 @@ TOOLS = [
         },
     },
     {
-        "name": "claude_reply",
+        "name": "expert_reply",
         "description": REPLY_DESCRIPTION,
         "inputSchema": {
             "type": "object",
             "properties": {
-                "ticket": {"type": "string", "description": "Ticket returned by ask_claude."},
+                "ticket": {"type": "string", "description": "Ticket returned by ask_expert."},
                 "wait_seconds": {"type": "integer", "description": "How long to block for the answer."},
             },
         },
     },
 ]
 
-SUBAGENT_TOOLS = [  # listed only with PING_CLAUDE_SUBAGENTS=on
+SUBAGENT_TOOLS = [  # listed only with PING_EXPERT_SUBAGENTS=on
     {
         "name": "run_subagent",
         "description": SUBAGENT_DESCRIPTION,
@@ -321,11 +338,11 @@ SUBAGENT_TOOLS = [  # listed only with PING_CLAUDE_SUBAGENTS=on
 
 
 class AdvisorError(Exception):
-    """Claude could not be asked, or did not answer."""
+    """An advisor could not be asked, or did not answer."""
 
 
 def env(name, default):
-    return os.environ.get("PING_CLAUDE_" + name) or default
+    return os.environ.get("PING_EXPERT_" + name) or default
 
 
 def advisor_tools():
@@ -334,7 +351,7 @@ def advisor_tools():
     bad = [t for t in tools if t not in READ_ONLY_TOOLS]
     if bad or not tools:
         raise AdvisorError(
-            "PING_CLAUDE_TOOLS may only list read-only tools (%s); refused: %s"
+            "PING_EXPERT_TOOLS may only list read-only tools (%s); refused: %s"
             % (", ".join(READ_ONLY_TOOLS), ", ".join(bad) or "(empty)")
         )
     return ",".join(tools)
@@ -344,11 +361,11 @@ def seconds(name, default):
     try:
         return max(0, int(env(name, default)))
     except ValueError:
-        raise AdvisorError("PING_CLAUDE_%s must be a whole number of seconds" % name)
+        raise AdvisorError("PING_EXPERT_%s must be a whole number of seconds" % name)
 
 
 def advisor_model(requested=None):
-    """The model for one ping: the worker's choice, else PING_CLAUDE_MODEL, else the default."""
+    """The model for one ping: the worker's choice, else PING_EXPERT_MODEL, else the default."""
     model = str(requested or "").strip() or env("MODEL", DEFAULT_MODEL)
     if not MODEL_NAME.match(model):  # also keeps a worker from smuggling in a CLI flag
         raise AdvisorError("Not a model name: %r" % model)
@@ -366,12 +383,12 @@ def advisor_effort(requested=None):
 def switch(name, default):
     value = env(name, default).lower()
     if value not in ("on", "off", "1", "0", "true", "false", "yes", "no"):
-        raise AdvisorError("PING_CLAUDE_%s must be on or off (got %r)" % (name, value))
+        raise AdvisorError("PING_EXPERT_%s must be on or off (got %r)" % (name, value))
     return value in ("on", "1", "true", "yes")
 
 
 def proactive():
-    """Whether the worker is told to ping Claude on its own at checkpoints."""
+    """Whether the worker is told to ping on its own at checkpoints."""
     return switch("PROACTIVE", "on")
 
 
@@ -379,22 +396,54 @@ def ask_description():
     second = second_model()
     return ASK_DESCRIPTION % (CHECKPOINTS if proactive() else "") + (
         " The answer also carries the opinion of a second advisor, the model %s, which is asked "
-        "at the same time and does not see Claude's answer. The same rules apply to it." % second
+        "at the same time and does not see the primary advisor's answer. The same rules apply to it. "
+        "Pass your own model name in caller_model only when your CLI or system prompt states it, so "
+        "the second advisor is skipped if you are already in that model family; pass skip_second "
+        "true only when the user asks to skip it." % second
         if second else "")
 
 
 def second_model():
     """The model of the second advisor, which the Antigravity CLI runs beside Claude. None: off."""
-    model = (os.environ.get("PING_CLAUDE_SECOND") or "").strip()
+    model = (os.environ.get("PING_EXPERT_SECOND") or "").strip()
     if model.lower() in ("", "off", "0", "false", "no"):
         return None
     if not MODEL_NAME.match(model):
-        raise AdvisorError("PING_CLAUDE_SECOND must be a model of the Antigravity CLI or off (got %r)" % model)
+        raise AdvisorError("PING_EXPERT_SECOND must be a model of the Antigravity CLI or off (got %r)" % model)
     return model
 
 
+def model_family(name):
+    """Split a model id or display name into (vendors, versions, specific), without effort
+    qualifiers or date stamps, so 'Google Gemini 4.0 Carbon (Low)' matches 'gemini-4-carbon-high'."""
+    text = re.sub(r"\[[^\]]*\]", "", str(name or "")).lower()
+    tokens = [t for t in re.findall(r"[a-z0-9]+", text) if not (len(t) == 8 and t.isdigit())]
+    while len(tokens) > 1 and tokens[-1] in EFFORT_SUFFIXES:
+        tokens.pop()
+    vendors = frozenset(MODEL_VENDORS[t] for t in tokens if t in MODEL_VENDORS)
+    versions = [t for t in tokens if t.isdigit()]
+    while len(versions) > 1 and versions[-1] == "0":
+        versions.pop()
+    specific = tuple(t for t in tokens if not t.isdigit() and t not in MODEL_VENDORS)
+    return vendors, tuple(versions), specific
+
+
+def same_model_family(caller, advisor):
+    """Whether caller and advisor name the same model family (ignoring effort tiers)."""
+    a, b = model_family(caller), model_family(advisor)
+    if a[2] != b[2]:
+        return False
+    if not a[2]:  # models with no sub-family word (e.g. gpt-5.2) need both vendor and version to match
+        return bool(a[0] and a[0] == b[0] and a[1] and a[1] == b[1])
+    if a[0] and b[0] and a[0] != b[0]:
+        return False
+    if a[1] and b[1] and a[1] != b[1]:
+        return False
+    return True
+
+
 def subagents_enabled():
-    """Subagents can write, so they are off until PING_CLAUDE_SUBAGENTS turns them on."""
+    """Subagents can write, so they are off until PING_EXPERT_SUBAGENTS turns them on."""
     return switch("SUBAGENTS", "off")
 
 
@@ -411,7 +460,7 @@ def subagent_settings(model=None, effort=None):
 
 def repo_scope(workdir):
     """One advisor per git repository (all of its worktrees share it), else one per directory."""
-    forced = os.environ.get("PING_CLAUDE_SCOPE")
+    forced = os.environ.get("PING_EXPERT_SCOPE")
     if forced:
         return re.sub(r"[^A-Za-z0-9._-]+", "-", forced)[:60] or "global"
     root = workdir  # outside git, unrelated directories must not share a memory
@@ -449,9 +498,11 @@ def uncommitted(workdir):
 
 
 def state_dir(scope):
-    base = os.environ.get("PING_CLAUDE_HOME") or os.path.join(
-        os.environ.get("XDG_STATE_HOME") or os.path.expanduser("~/.local/state"), "ping-claude"
-    )
+    base = os.path.abspath(os.path.expanduser(
+        os.environ.get("PING_EXPERT_HOME") or os.path.join(
+            os.environ.get("XDG_STATE_HOME") or "~/.local/state", "ping-expert"
+        )
+    ))
     path = os.path.join(base, scope)
     # The advisor always runs from this neutral directory and reaches the worker's
     # checkout through --add-dir, so one session can serve every worktree.
@@ -473,7 +524,7 @@ def thread_name(given):
 
 
 class FileLock:
-    """Lock shared by every ping-claude process and thread on this machine. It is exclusive,
+    """Lock shared by every ping-expert process and thread on this machine. It is exclusive,
     unless every holder asks for a shared one: those hold it together and keep exclusive ones out."""
 
     def __init__(self, path, shared=False):
@@ -499,7 +550,7 @@ class FileLock:
             if STOPPING.is_set():
                 if fcntl:
                     self.handle.close()
-                raise AdvisorError("ping-claude is shutting down.")
+                raise AdvisorError("ping-expert is shutting down.")
 
     def __exit__(self, *exc):
         if fcntl:
@@ -564,7 +615,7 @@ def other_branches(home, thread, since, new):
     lines = []
     if asked:
         lines += ["", "Other threads asked you on their own branches, which you have not seen "
-                  "(collected by ping-claude):"]
+                  "(collected by ping-expert):"]
         for name, (count, ts, question) in sorted(asked.items(), key=lambda item: -item[1][1])[:20]:
             lines.append("- %s: %d ping%s, the last one %d min ago: %s (threads/%s.md)" % (
                 name, count, "" if count == 1 else "s", (time.time() - ts) / 60,
@@ -631,9 +682,9 @@ def stop(signum, frame):
 
 
 def notify(event, message):
-    """Run the user's PING_CLAUDE_NOTIFY command, so that a person hears of a lost network or a
+    """Run the user's PING_EXPERT_NOTIFY command, so that a person hears of a lost network or a
     failed job even when no agent is waiting. The text goes in by environment, never by the shell."""
-    command = os.environ.get("PING_CLAUDE_NOTIFY")
+    command = os.environ.get("PING_EXPERT_NOTIFY")
     if not command:
         return
 
@@ -641,7 +692,7 @@ def notify(event, message):
         try:
             subprocess.run(command, shell=True, timeout=60, stdin=subprocess.DEVNULL,
                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                           env=dict(os.environ, PING_CLAUDE_EVENT=event, PING_CLAUDE_MESSAGE=message))
+                           env=dict(os.environ, PING_EXPERT_EVENT=event, PING_EXPERT_MESSAGE=message))
         except (OSError, subprocess.SubprocessError):
             pass  # a broken notifier must not break the job
 
@@ -652,7 +703,7 @@ def run_cli(cmd, prompt, cwd, name, env=None, on_line=None, on_start=None):
     """Run one agent CLI to its end: exit code, stdout, stderr. The code is None after a timeout.
     on_line gets every line of stdout as soon as the CLI prints it."""
     if STOPPING.is_set():
-        raise AdvisorError("ping-claude is shutting down.")
+        raise AdvisorError("ping-expert is shutting down.")
     try:
         proc = subprocess.Popen(
             cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
@@ -706,7 +757,7 @@ def run_cli(cmd, prompt, cwd, name, env=None, on_line=None, on_start=None):
 def run_claude(prompt, workdir, home, model, effort, *session):
     """One turn of the advisor. session says which one: the flags that resume, start or branch it."""
     cmd = [
-        env("BIN", "claude"), "-p",
+        os.path.expanduser(env("CLAUDE_BIN", "claude")), "-p",
         "--model", model,
         "--effort", effort,
         "--tools", advisor_tools(),
@@ -720,7 +771,7 @@ def run_claude(prompt, workdir, home, model, effort, *session):
     ] + list(session) + ["--output-format", "json"]
     code, stdout, stderr = run_cli(cmd, prompt, os.path.join(home, "cwd"), "Claude Code")
     if code is None:
-        raise AdvisorError("Claude did not answer within PING_CLAUDE_TIMEOUT.")
+        raise AdvisorError("Claude did not answer within PING_EXPERT_TIMEOUT.")
     try:
         data = json.loads(stdout)
     except ValueError:
@@ -764,7 +815,7 @@ def tracked_files(workdir):
         return []
     if len(names) > FILES_LIMIT:
         names = names[:FILES_LIMIT].rsplit("\n", 1)[0] + "\n[cut off here: the list is longer]"
-    return ["", "Files of the checkout, relative to %s (collected by ping-claude):" % workdir, names]
+    return ["", "Files of the checkout, relative to %s (collected by ping-expert):" % workdir, names]
 
 
 def run_second(model, parts, workdir, home, on_start):
@@ -775,7 +826,7 @@ def run_second(model, parts, workdir, home, on_start):
     # an argument has a size limit, and every user of the machine can see it in the process list.
     ping = os.path.join(cwd, "ping-%s.md" % uuid.uuid4().hex)
     cmd = [
-        env("AGY_BIN", "agy"),
+        os.path.expanduser(env("AGY_BIN", "agy")),
         "--print=Read the file %s in full, then answer the ping in it. The file holds your "
         "instructions and the question." % ping,
         "--model", model,
@@ -794,7 +845,7 @@ def run_second(model, parts, workdir, home, on_start):
         except OSError:
             pass
     if code is None:
-        raise AdvisorError("it did not answer within PING_CLAUDE_TIMEOUT.")
+        raise AdvisorError("it did not answer within PING_EXPERT_TIMEOUT.")
     try:
         data = json.loads(stdout)
     except ValueError:
@@ -808,13 +859,41 @@ def run_second(model, parts, workdir, home, on_start):
     return answer
 
 
-def ask(question, workdir, thread, context="", paths=(), model=None, effort=None, branch=False):
-    """Send one ping and return the reply: answer, model, effort. With PING_CLAUDE_SECOND the
-    second advisor gets the same ping at the same time, and its opinion comes back as "second".
+def ask(question, workdir, thread, context="", paths=(), model=None, effort=None, branch=False,
+        caller_model=None, skip_second=False):
+    """Send one ping and return the reply: answer, model, effort. With PING_EXPERT_SECOND the
+    second advisor gets the same ping at the same time, and its opinion comes back as "second",
+    unless skip_second is true or caller_model is in the same model family as the second advisor.
     If only the second advisor answers, the reply has Claude's "error" in place of an answer."""
     name = second_model()
+    caller = " ".join(caller_model.split())[:120] if isinstance(caller_model, str) else ""
+    skip = skip_second is True or (isinstance(skip_second, str) and skip_second.strip().lower() == "true")
+    extra = {"caller_model": caller} if caller else {}
+    skipped = None
+    if name:
+        if skip:
+            skipped = {"model": name, "reason": "requested"}
+            extra["second_skipped"] = "requested"
+            name = None
+        elif caller and same_model_family(caller, name):
+            skipped = {"model": name, "reason": "same_family", "caller_model": caller}
+            extra["second_skipped"] = "same_family"
+            name = None
     if not name:
-        return consult(question, workdir, thread, context, paths, model, effort, branch)
+        try:
+            reply = consult(question, workdir, thread, context, paths, model, effort, branch, log_extra=extra)
+        except AdvisorError as e:
+            if not skipped:
+                raise
+            if skipped["reason"] == "same_family":
+                raise AdvisorError(
+                    "%s The second advisor (%s) was skipped because caller_model (%s) is in the same "
+                    "model family; omit caller_model if you want to ask it anyway." % (
+                        e, skipped["model"], skipped["caller_model"]))
+            raise AdvisorError(
+                "%s The second advisor (%s) was skipped as requested; call again without skip_second "
+                "if you want to ask it." % (e, skipped["model"]))
+        return dict(reply, second_skipped=skipped) if skipped else reply
     second, procs, runs, dropped = {"model": name}, [], [], threading.Event()
     label = thread_name(thread) if branch else thread  # as the log has it for Claude
 
@@ -843,7 +922,7 @@ def ask(question, workdir, thread, context="", paths=(), model=None, effort=None
         runs[0].start()
 
     try:
-        reply = consult(question, workdir, thread, context, paths, model, effort, branch, beside)
+        reply = consult(question, workdir, thread, context, paths, model, effort, branch, beside, extra)
     except AdvisorError as e:
         if STOPPING.is_set():  # we are shutting down: let its run end and clear up before we go
             dropped.set()
@@ -854,7 +933,7 @@ def ask(question, workdir, thread, context="", paths=(), model=None, effort=None
         for run in runs:  # Claude cannot be asked: the second advisor's answer is worth the wait
             run.join()
         if "answer" not in second:
-            raise AdvisorError("%s The second advisor (%s) could not answer either: %s" % (
+            raise AdvisorError("Claude could not answer: %s The second advisor (%s) could not answer either: %s" % (
                 e, name, second.get("error")))
         return {"error": str(e), "second": second}
     except BaseException:  # the ping is given up: stop the second advisor too
@@ -871,7 +950,7 @@ def ask(question, workdir, thread, context="", paths=(), model=None, effort=None
 
 
 def consult(question, workdir, thread, context="", paths=(), model=None, effort=None, branch=False,
-            beside=None):
+            beside=None, log_extra=None):
     """Send one ping to the repository's advisor and return its reply: answer, model, effort.
     With branch, the thread asks on its own branch of the advisor, not in the shared session.
     beside is called with the ping once it is put together, before Claude is asked."""
@@ -890,13 +969,15 @@ def consult(question, workdir, thread, context="", paths=(), model=None, effort=
             "- %s" % os.path.join(workdir, str(p)) for p in paths]
     changes = uncommitted(workdir)
     if changes:
-        parts += ["", "Uncommitted changes in the worker's checkout (collected by ping-claude, "
+        parts += ["", "Uncommitted changes in the worker's checkout (collected by ping-expert, "
                   "not by the worker):", changes]
     if beside:
         beside(parts, workdir, home)
     started = time.time()
     record = {"ts": started, "thread": thread, "workdir": workdir, "model": model, "effort": effort,
               "question": question, "context": context}
+    if log_extra:
+        record.update(log_extra)
     if branch:
         record["branch"] = True
     # The shared advisor has one lock, and each branch has its own: a branch answers while the
@@ -984,17 +1065,25 @@ def consult(question, workdir, thread, context="", paths=(), model=None, effort=
 def wrap(reply):
     second = reply.get("second")
     if "answer" not in reply:  # Claude failed, and the second advisor stands in for it
-        return ('Claude could not answer: %s\n\n<second_opinion model="%s">\n%s\n</second_opinion>\n\n%s '
+        return ('Claude could not answer: %s\n\n<expert_opinion model="%s">\n%s\n</expert_opinion>\n\n%s '
                 "Only the second advisor answered this ping. Say so in your report, with the reason why "
                 "Claude gave no answer." % (reply["error"], second["model"], second["answer"].strip(), CONTRACT))
-    text = '<claude_opinion model="%s" effort="%s">\n%s\n</claude_opinion>\n\n' % (
+    text = '<expert_opinion model="%s" effort="%s">\n%s\n</expert_opinion>\n\n' % (
         reply["model"], reply["effort"], reply["answer"].strip())
+    skipped = reply.get("second_skipped")
+    if skipped:
+        if skipped.get("reason") == "same_family":
+            note = " The second advisor (%s) was skipped because caller_model (%s) is in the same model family." % (
+                skipped["model"], skipped["caller_model"])
+        else:
+            note = " The second advisor (%s) was skipped for this ping." % skipped["model"]
+        return text + CONTRACT + note
     if not second:
         return text + CONTRACT
     if "answer" not in second:
         return text + CONTRACT + " The second advisor (%s) could not answer: %s" % (
             second["model"], second.get("error"))
-    return text + '<second_opinion model="%s">\n%s\n</second_opinion>\n\n%s' % (
+    return text + '<expert_opinion model="%s">\n%s\n</expert_opinion>\n\n%s' % (
         second["model"], second["answer"].strip(), SECOND_CONTRACT)
 
 
@@ -1022,7 +1111,7 @@ def delegate(task, workdir, session=None, model=None, effort=None, watch=None):
     session = str(session or "").strip()
     if session and not SESSION_ID.match(session):  # also keeps a CLI flag out of this place
         raise AdvisorError("Not a subagent session: %r" % session)
-    cmd = [env("CODEX_BIN", "codex"), "exec"] + (["resume", session] if session else []) + [
+    cmd = [os.path.expanduser(env("CODEX_BIN", "codex")), "exec"] + (["resume", session] if session else []) + [
         "--json", "--skip-git-repo-check", "--model", model,
         # Sandboxed: the subagent writes inside workdir, which is its cwd. Never the bypass flag.
         "-c", 'sandbox_mode="workspace-write"',
@@ -1031,7 +1120,7 @@ def delegate(task, workdir, session=None, model=None, effort=None, watch=None):
         # Codex's fast mode: quicker answers for more usage. A model without it ignores this.
     ] + (["-c", 'service_tier="fast"'] if fast else []) + ["-"]
     prompt = task.strip() if session else "%s\n\nTask:\n%s" % (SUBAGENT_PROMPT, task.strip())
-    # If Codex has ping-claude among its own MCP servers, that copy must not hand out
+    # If Codex has ping-expert among its own MCP servers, that copy must not hand out
     # subagents again: a subagent does not start subagents.
     got = {"session": session, "report": "", "error": "", "offline": ""}
 
@@ -1062,13 +1151,13 @@ def delegate(task, workdir, session=None, model=None, effort=None, watch=None):
                 watch(activity(kind, item), False)
 
     code, _, stderr = run_cli(cmd, prompt, workdir, "Codex",
-                              dict(os.environ, PING_CLAUDE_SUBAGENTS="off"), seen)
+                              dict(os.environ, PING_EXPERT_SUBAGENTS="off"), seen)
     session, report, error = got["session"], got["report"], got["error"] or got["offline"]
     # A subagent that stops half-way is not lost: its changes are on disk and its session can go on.
     resume = " To continue it, pass session %s." % session if session else ""
     if code is None:
         raise AdvisorError(
-            "The subagent did not finish within PING_CLAUDE_TIMEOUT and was stopped.%s What it changed "
+            "The subagent did not finish within PING_EXPERT_TIMEOUT and was stopped.%s What it changed "
             "so far is in the checkout.%s" % (
                 " It had lost its network connection and was waiting to reconnect." if got["offline"] else "",
                 resume))
@@ -1086,8 +1175,9 @@ def wrap_report(result):
 
 
 class Job:
-    def __init__(self, who, where=""):
-        self.who = who  # "Claude" or "The subagent"
+    def __init__(self, who, waiter, where=""):
+        self.who = who  # "The advisor" or "The subagent"
+        self.waiter = waiter  # "expert_reply" or "subagent_reply"
         self.where = where  # its workdir, for the person who reads a notification
         self.ticket = uuid.uuid4().hex[:8]
         self.started = time.time()
@@ -1199,7 +1289,7 @@ class Server:
                 result = {
                     "protocolVersion": wanted if wanted in PROTOCOL_VERSIONS else PROTOCOL_VERSIONS[0],
                     "capabilities": {"tools": {}},
-                    "serverInfo": {"name": "ping-claude", "version": __version__},
+                    "serverInfo": {"name": "ping-expert", "version": __version__},
                     "instructions": ask_description() + (
                         "\n\n" + SUBAGENT_DESCRIPTION if self.subagents else ""),
                 }
@@ -1220,13 +1310,13 @@ class Server:
         self.send({"jsonrpc": "2.0", "id": request_id, "result": result})
 
     def call_tool(self, name, args):
-        known = name in ("ask_claude", "claude_reply") or (
+        known = name in ("ask_expert", "expert_reply") or (
             self.subagents and name in ("run_subagent", "subagent_reply"))
         if known and name in STARTS:
             need, who, waiter = STARTS[name]
             if not isinstance(args.get(need), str) or not args[need].strip():
                 return "%s needs a non-empty %s." % (name, need), True
-            job = Job(who, str(args.get("workdir") or os.getcwd()))
+            job = Job(who, waiter, str(args.get("workdir") or os.getcwd()))
             self.jobs[job.ticket] = self.last[waiter] = job
             # Not a daemon thread: if the agent session ends mid-question, this process
             # stays alive until Claude finishes, so the session lock is never dropped early.
@@ -1236,7 +1326,7 @@ class Server:
             job = self.jobs.get(args.get("ticket")) if args.get("ticket") else self.last.get(name)
             if job is None:
                 return "No %s is waiting for an answer in this thread." % (
-                    "question" if name == "claude_reply" else "subagent"), True
+                    "question" if name == "expert_reply" else "subagent"), True
         else:
             raise ValueError("Unknown tool: %s" % name)
 
@@ -1245,9 +1335,8 @@ class Server:
             wait = seconds("WAIT", "50")
         running = job.wait(wait)
         if running:
-            waiter = "claude_reply" if job.who == "Claude" else "subagent_reply"
             return "%s Call %s with this ticket to keep waiting. Do not guess the result." % (
-                running, waiter), False
+                running, job.waiter), False
         if job.error:
             return "%s could not finish: %s" % (job.who, job.error), True
         return job.answer, False
@@ -1255,11 +1344,12 @@ class Server:
     def run_job(self, job, name, args):
         workdir = args.get("workdir") or os.getcwd()
         try:
-            if name == "ask_claude":
+            if name == "ask_expert":
                 named = args.get("thread")  # a thread that names itself asks on its own branch
                 job.answer = wrap(ask(
                     args["question"], workdir, named or self.thread, args.get("context") or "",
                     args.get("paths") or (), args.get("model"), args.get("effort"), bool(named),
+                    args.get("caller_model"), args.get("skip_second"),
                 ))
             else:
                 job.answer = wrap_report(delegate(
@@ -1273,9 +1363,9 @@ class Server:
 
 def main(argv=None):
     parser = argparse.ArgumentParser(
-        prog="ping-claude",
-        description="One read-only Claude advisor that any coding agent can ping over MCP, "
-                    "plus optional Codex subagents.",
+        prog="ping-expert",
+        description="Read-only expert advisors (Claude, plus an optional second advisor) that any coding "
+                    "agent can ping over MCP, plus optional Codex subagents.",
     )
     parser.add_argument("--version", action="version", version=__version__)
     sub = parser.add_subparsers(dest="command")
@@ -1285,8 +1375,11 @@ def main(argv=None):
     asker.add_argument("--context", default="", help="your position and evidence")
     asker.add_argument("--thread", help="your own name, when you are one of several agents: you then "
                                         "ask on your own branch of the advisor")
-    asker.add_argument("--model", help="advisor model for this question (default: PING_CLAUDE_MODEL)")
-    asker.add_argument("--effort", choices=EFFORTS, help="effort for this question (default: PING_CLAUDE_EFFORT)")
+    asker.add_argument("--model", help="advisor model for this question (default: PING_EXPERT_MODEL)")
+    asker.add_argument("--effort", choices=EFFORTS, help="effort for this question (default: PING_EXPERT_EFFORT)")
+    asker.add_argument("--caller-model", help="your own model name if you know it (skips a second advisor "
+                                              "in the same model family)")
+    asker.add_argument("--no-second", action="store_true", help="skip the configured second advisor for this ping")
     status = sub.add_parser("status", help="show the advisor sessions and branches for this repository")
     reset = sub.add_parser("reset", help="forget the advisor sessions and branches; the next ping starts a new one")
     reset.add_argument("--model", help="forget only this model's session and its branches (default: all of them)")
@@ -1311,7 +1404,8 @@ def main(argv=None):
         elif args.command == "ask":
             question = sys.stdin.read() if args.question == "-" else args.question
             print(wrap(ask(question, args.workdir, args.thread or env("THREAD", "cli"), args.context,
-                           model=args.model, effort=args.effort, branch=bool(args.thread))))
+                           model=args.model, effort=args.effort, branch=bool(args.thread),
+                           caller_model=args.caller_model, skip_second=args.no_second)))
         else:
             scope = repo_scope(os.path.realpath(args.workdir))
             home = state_dir(scope)
@@ -1358,7 +1452,7 @@ def main(argv=None):
                 if not sessions:
                     print("session:  (none yet)")
     except AdvisorError as e:
-        print("ping-claude: %s" % e, file=sys.stderr)
+        print("ping-expert: %s" % e, file=sys.stderr)
         return 1
     return 0
 

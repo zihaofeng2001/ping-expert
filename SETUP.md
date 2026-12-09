@@ -1,4 +1,4 @@
-# Set up ping-claude with the Antigravity CLI
+# Set up ping-expert with the Antigravity CLI
 
 These steps are written for a coding agent that runs in the Antigravity CLI (`agy`) on
 the user's machine. Do them in order. Change nothing that a step does not name. Do not
@@ -21,54 +21,76 @@ Run `claude --version`, `codex --version` and `uv --version`.
 ## 2. Install the command
 
 ```bash
-uv tool install --force git+https://github.com/zihaofeng2001/ping-claude
+uv tool install --force git+https://github.com/zihaofeng2001/ping-expert
 ```
 
 Without `uv`:
 
 ```bash
-mkdir -p ~/.local/bin && curl -fsSL https://raw.githubusercontent.com/zihaofeng2001/ping-claude/main/ping_claude.py \
-  -o ~/.local/bin/ping-claude && chmod +x ~/.local/bin/ping-claude
+mkdir -p ~/.local/bin && curl -fsSL https://raw.githubusercontent.com/zihaofeng2001/ping-expert/main/ping_expert.py \
+  -o ~/.local/bin/ping-expert && chmod +x ~/.local/bin/ping-expert
 ```
 
-Find the absolute path of the command: `command -v ping-claude`, or
-`~/.local/bin/ping-claude` if that prints nothing. Run `<that path> --version`. It must
+Find the absolute path of the command: `command -v ping-expert`, or
+`~/.local/bin/ping-expert` if that prints nothing. Run `<that path> --version`. It must
 print a version number. Use this absolute path in step 3.
 
-If `command -v ping-claude` printed nothing, the command is not on the user's `PATH`.
+If `command -v ping-expert` printed nothing, the command is not on the user's `PATH`.
 Go on, and say so in step 6: agents without MCP tools, such as the workers of a swarm,
-call `ping-claude` by its name and do not find it until its directory is on the `PATH`.
+call `ping-expert` by its name and do not find it until its directory is on the `PATH`.
 
 ## 3. Register the MCP server
+
+First run `agy mcp list`. If `ping-expert` or an older `ping-claude` server is listed,
+read its environment variables in `~/.gemini/config/mcp_config.json` (preferring
+`ping-expert` if both are present) so you can carry over any custom settings (such as
+`SECOND`, `MODEL`, `EFFORT`, `WAIT`, `HOME`, `NOTIFY`). Map any `PING_CLAUDE_*` names to
+`PING_EXPERT_*` (with `PING_CLAUDE_BIN` becoming `PING_EXPERT_CLAUDE_BIN`). If you cannot
+read that file or find the entry's variables, go on with the defaults below and say so in
+step 6.
 
 With `codex` installed:
 
 ```bash
-agy mcp add --env PING_CLAUDE_WAIT=150 --env PING_CLAUDE_SUBAGENTS=on ping-claude -- <absolute path>
+agy mcp add --env PING_EXPERT_WAIT=150 --env PING_EXPERT_SUBAGENTS=on ping-expert -- <absolute path>
 ```
 
-Without `codex`, leave out `--env PING_CLAUDE_SUBAGENTS=on`.
+Without `codex`, leave out `--env PING_EXPERT_SUBAGENTS=on`. Where a carried-over setting
+overlaps a default above, use the carried-over value (except `PING_EXPERT_SUBAGENTS=on`
+without `codex`). If subagents end up off — because `codex` is missing or because the
+carried-over setting turns them off — treat subagents as off in steps 4 and 5 as well.
 
-Only if the user asked for a second advisor, add `--env PING_CLAUDE_SECOND=<model>` with
-the model they named, as `agy models` lists it. Otherwise leave it out: it doubles the
-opinions and uses the user's Gemini quota on every ping.
+Only if the user asked for a second advisor (or carried `SECOND` over from an existing
+registration), add `--env PING_EXPERT_SECOND=<model>` with the model they named, as
+`agy models` lists it. Otherwise leave it out: it doubles the opinions and uses the
+user's Gemini quota on every ping.
+
+Only if `agy mcp list` showed `ping-claude`, remove the old registration now that
+`ping-expert` is added:
+
+```bash
+agy mcp remove ping-claude
+```
 
 ## 4. Allow the tools
 
-In `~/.gemini/antigravity-cli/settings.json`, add these five entries to the list
-`permissions.allow`. With subagents off, add only the first three. Create the file, the `permissions` object or the list if it is not
-there. Keep every other key and every entry that is already in the file.
+In `~/.gemini/antigravity-cli/settings.json`, add whichever of these five entries are
+missing from the list `permissions.allow`. With subagents off, add only the first three.
+Create the file, the `permissions` object or the list if it is not there. If the list
+still has `"command(ping-claude)"` or any entry starting with `"mcp(ping-claude/"`,
+remove those entries. Keep every other key and every other entry that is already in the
+file.
 
 ```json
-"mcp(ping-claude/ask_claude)",
-"mcp(ping-claude/claude_reply)",
-"command(ping-claude)",
-"mcp(ping-claude/run_subagent)",
-"mcp(ping-claude/subagent_reply)"
+"mcp(ping-expert/ask_expert)",
+"mcp(ping-expert/expert_reply)",
+"command(ping-expert)",
+"mcp(ping-expert/run_subagent)",
+"mcp(ping-expert/subagent_reply)"
 ```
 
 The third entry is for agents that have no MCP tools, such as the workers of a swarm:
-it lets them run `ping-claude ask` in a shell, outside the terminal sandbox, without
+it lets them run `ping-expert ask` in a shell, outside the terminal sandbox, without
 asking the user.
 
 Check that the file is still valid JSON.
@@ -78,24 +100,35 @@ Check that the file is still valid JSON.
 Fetch the rules:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/zihaofeng2001/ping-claude/main/GEMINI.sample.md
+curl -fsSL https://raw.githubusercontent.com/zihaofeng2001/ping-expert/main/GEMINI.sample.md
 ```
 
-With subagents off, remove the line that starts with `<!-- ping-claude:subagents` and
-every line after it up to, but not including, `<!-- ping-claude:end -->`. Those rules
+With subagents off, remove the line that starts with `<!-- ping-expert:subagents` and
+every line after it up to, but not including, `<!-- ping-expert:end -->`. Those rules
 name a tool that the server does not offer then.
 
-If `~/.gemini/GEMINI.md` already contains the line `<!-- ping-claude:start -->`,
-replace everything from that line to `<!-- ping-claude:end -->` with the rules. If not,
-append the rules to the end of the file, after one empty line if the file has text in
-it; create the file if it does not exist. Never remove or change anything else in that
-file.
+Update `~/.gemini/GEMINI.md` without removing or changing anything else in the file:
+
+- If it already contains `<!-- ping-expert:start -->` through `<!-- ping-expert:end -->`,
+  replace that block with the rules. If it also contains a legacy
+  `<!-- ping-claude:start -->` through `<!-- ping-claude:end -->` block, remove that
+  legacy block too.
+- Otherwise, if it contains `<!-- ping-claude:start -->` through `<!-- ping-claude:end -->`,
+  replace that block with the rules.
+- Otherwise, append the rules to the end of the file, after one empty line if the file has
+  text in it; create the file if it does not exist.
 
 ## 6. Check and report
 
-Run `agy mcp list` and `<absolute path> status`. Then tell the user:
+Run `agy mcp list` and `<absolute path> status`. Also check `command -v ping-claude` and
+`~/.local/bin/ping-claude` (plus the command path of any removed `ping-claude` entry),
+without uninstalling it (other clients may still use it). Then tell the user:
 
 - what you installed and where,
 - whether subagents are on, and why not if they are off,
 - which files you changed,
+- if `PING_CLAUDE_NOTIFY` was carried over as `PING_EXPERT_NOTIFY`, to update that notify
+  script or command to read `PING_EXPERT_EVENT` and `PING_EXPERT_MESSAGE`,
+- if an older `ping-claude` binary was found, its path so they can uninstall it once all
+  clients have switched to `ping-expert`,
 - that the new tools appear in the next `agy` session, not in this one.

@@ -12,12 +12,12 @@ import time
 import unittest
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-SCRIPT = os.path.join(os.path.dirname(HERE), "ping_claude.py")
+SCRIPT = os.path.join(os.path.dirname(HERE), "ping_expert.py")
 FAKE = os.path.join(HERE, "fake_claude.py")
 FAKE_CODEX = os.path.join(HERE, "fake_codex.py")
 FAKE_AGY = os.path.join(HERE, "fake_agy.py")
 sys.path.insert(0, os.path.dirname(HERE))
-import ping_claude  # noqa: E402
+import ping_expert  # noqa: E402
 
 
 class Client:
@@ -54,9 +54,9 @@ class Client:
         self.proc.stderr.close()
 
 
-class PingClaudeTest(unittest.TestCase):
+class PingExpertTest(unittest.TestCase):
     def setUp(self):
-        self.tmp = os.path.realpath(tempfile.mkdtemp(prefix="ping-claude-test-"))
+        self.tmp = os.path.realpath(tempfile.mkdtemp(prefix="ping-expert-test-"))
         self.addCleanup(shutil.rmtree, self.tmp, True)
         self.workdir = os.path.join(self.tmp, "work")
         os.mkdir(self.workdir)
@@ -66,22 +66,20 @@ class PingClaudeTest(unittest.TestCase):
             with open(path, "w") as f:
                 f.write('#!/bin/sh\nexec "%s" "%s" "$@"\n' % (sys.executable, script))
             os.chmod(path, 0o755)
-        self.env = dict(
-            os.environ,
-            PING_CLAUDE_BIN=fake_bin,
-            PING_CLAUDE_CODEX_BIN=fake_codex_bin,
-            PING_CLAUDE_AGY_BIN=fake_agy_bin,
+        self.env = {
+            key: value for key, value in os.environ.items()
+            if not key.startswith(("PING_EXPERT_", "PING_CLAUDE_"))
+        }
+        self.env.update(
+            PING_EXPERT_CLAUDE_BIN=fake_bin,
+            PING_EXPERT_CODEX_BIN=fake_codex_bin,
+            PING_EXPERT_AGY_BIN=fake_agy_bin,
             FAKE_AGY_LOG=os.path.join(self.tmp, "agy.jsonl"),
-            PING_CLAUDE_HOME=os.path.join(self.tmp, "state"),
-            PING_CLAUDE_SCOPE="test",
+            PING_EXPERT_HOME=os.path.join(self.tmp, "state"),
+            PING_EXPERT_SCOPE="test",
             FAKE_LOG=os.path.join(self.tmp, "calls.jsonl"),
             FAKE_SESSIONS=os.path.join(self.tmp, "sessions.json"),
         )
-        for name in ("PING_CLAUDE_TOOLS", "PING_CLAUDE_WAIT", "PING_CLAUDE_MODEL", "PING_CLAUDE_EFFORT",
-                     "PING_CLAUDE_THREAD", "PING_CLAUDE_TIMEOUT", "PING_CLAUDE_SECOND", "PING_CLAUDE_SUBAGENTS", "PING_CLAUDE_PROACTIVE",
-                     "PING_CLAUDE_SUBAGENT_MODEL", "PING_CLAUDE_SUBAGENT_EFFORT", "PING_CLAUDE_SUBAGENT_FAST",
-                     "PING_CLAUDE_OFFLINE_AFTER", "PING_CLAUDE_NOTIFY"):
-            self.env.pop(name, None)
 
     def client(self, **extra):
         client = Client(dict(self.env, **extra), self.workdir)
@@ -111,22 +109,31 @@ class PingClaudeTest(unittest.TestCase):
         init = client.request("initialize", {"protocolVersion": "2025-06-18", "capabilities": {}})["result"]
         self.assertEqual(init["protocolVersion"], "2025-06-18")
         self.assertEqual(init["capabilities"], {"tools": {}})
+        self.assertEqual(init["serverInfo"]["name"], "ping-expert")
         newer = client.request("initialize", {"protocolVersion": "2099-01-01"})["result"]
         self.assertEqual(newer["protocolVersion"], "2025-11-25")
         tools = client.request("tools/list")["result"]["tools"]
-        self.assertEqual([tool["name"] for tool in tools], ["ask_claude", "claude_reply"])
+        self.assertEqual([tool["name"] for tool in tools], ["ask_expert", "expert_reply"])
         self.assertEqual(client.request("ping")["result"], {})
         self.assertEqual(client.request("resources/list")["error"]["code"], -32601)
 
+    def test_removed_tool_names_are_rejected(self):
+        client = self.client()
+        for old in ("ask_claude", "claude_reply"):
+            reply = client.request("tools/call", {"name": old, "arguments": {"question": "hi"}})
+            self.assertIn("error", reply)
+            self.assertIn("Unknown tool", reply["error"]["message"])
+        self.assertEqual(self.calls(), [])
+
     def test_answer_carries_the_contract_and_the_advisor_is_read_only(self):
         text, failed = self.client().tool(
-            "ask_claude", question="Is the retry loop safe?", context="I think yes", paths=["a.py"])
+            "ask_expert", question="Is the retry loop safe?", context="I think yes", paths=["a.py"])
         self.assertFalse(failed)
         self.assertIn("FAKE ANSWER to: Is the retry loop safe?", text)
         self.assertIn("may overrule it", text)
         self.assertIn("in your own words", text)
         self.assertIn("name each specific risk", text)
-        self.assertIn('<claude_opinion model="claude-fable-5-2" effort="xhigh">', text)
+        self.assertIn('<expert_opinion model="claude-fable-5-2" effort="xhigh">', text)
 
         call = self.calls()[0]
         self.assertEqual(self.flag(call, "--model"), "claude-fable-5-2")
@@ -140,18 +147,18 @@ class PingClaudeTest(unittest.TestCase):
         self.assertIn("- %s" % os.path.join(self.workdir, "a.py"), call["prompt"])  # not Claude's cwd
 
     def test_every_ping_resumes_the_same_session(self):
-        self.client().tool("ask_claude", question="first")
-        self.client().tool("ask_claude", question="second")  # a second agent session
+        self.client().tool("ask_expert", question="first")
+        self.client().tool("ask_expert", question="second")  # a second agent session
         first, second = self.calls()
         self.assertEqual(self.flag(second, "--resume"), self.flag(first, "--session-id"))
 
     def test_model_and_effort_can_be_chosen_for_one_ping(self):
         client = self.client()
-        client.tool("ask_claude", question="default advisor")
-        text, failed = client.tool("ask_claude", question="another model", model="opus", effort="low")
-        client.tool("ask_claude", question="default advisor again")
+        client.tool("ask_expert", question="default advisor")
+        text, failed = client.tool("ask_expert", question="another model", model="opus", effort="low")
+        client.tool("ask_expert", question="default advisor again")
         self.assertFalse(failed)
-        self.assertIn('<claude_opinion model="claude-opus-5-5" effort="low">', text)  # what really answered
+        self.assertIn('<expert_opinion model="claude-opus-5-5" effort="low">', text)  # what really answered
 
         default, chosen, again = self.calls()
         self.assertEqual((self.flag(chosen, "--model"), self.flag(chosen, "--effort")), ("opus", "low"))
@@ -160,10 +167,10 @@ class PingClaudeTest(unittest.TestCase):
 
     def test_alias_and_full_name_reach_the_same_advisor(self):
         client = self.client()
-        client.tool("ask_claude", question="full name")
-        client.tool("ask_claude", question="alias, not yet known", model="fable")
-        client.tool("ask_claude", question="alias again", model="fable")
-        client.tool("ask_claude", question="full name again")
+        client.tool("ask_expert", question="full name")
+        client.tool("ask_expert", question="alias, not yet known", model="fable")
+        client.tool("ask_expert", question="alias again", model="fable")
+        client.tool("ask_expert", question="full name again")
         first, _, alias, full = self.calls()
         self.assertEqual(self.flag(alias, "--model"), "fable")
         self.assertEqual(self.flag(alias, "--resume"), self.flag(first, "--session-id"))
@@ -171,74 +178,76 @@ class PingClaudeTest(unittest.TestCase):
 
     def test_alias_first_then_full_name(self):
         client = self.client()
-        client.tool("ask_claude", question="alias", model="fable")
-        client.tool("ask_claude", question="full name")
+        client.tool("ask_expert", question="alias", model="fable")
+        client.tool("ask_expert", question="full name")
         first, second = self.calls()
         self.assertEqual(self.flag(second, "--resume"), self.flag(first, "--session-id"))
 
     def test_environment_sets_the_default_model_and_effort(self):
-        self.client(PING_CLAUDE_MODEL="sonnet", PING_CLAUDE_EFFORT="High").tool("ask_claude", question="q")
-        call = self.calls()[0]
-        self.assertEqual((self.flag(call, "--model"), self.flag(call, "--effort")), ("sonnet", "high"))
+        self.client(PING_EXPERT_MODEL="sonnet", PING_EXPERT_EFFORT="High").tool("ask_expert", question="q")
+        self.client(PING_CLAUDE_MODEL="sonnet").tool("ask_expert", question="q2")  # legacy prefix is ignored
+        first, second = self.calls()
+        self.assertEqual((self.flag(first, "--model"), self.flag(first, "--effort")), ("sonnet", "high"))
+        self.assertEqual(self.flag(second, "--model"), "claude-fable-5-2")
 
     def test_bad_model_or_effort_never_reaches_claude(self):
         client = self.client()
         for arguments in ({"model": "--dangerously-skip-permissions"}, {"effort": "bogus"}):
-            text, failed = client.tool("ask_claude", question="q", **arguments)
+            text, failed = client.tool("ask_expert", question="q", **arguments)
             self.assertTrue(failed, text)
         self.assertEqual(self.calls(), [])
-        run = self.cli("serve", PING_CLAUDE_EFFORT="bogus")
+        run = self.cli("serve", PING_EXPERT_EFFORT="bogus")
         self.assertEqual(run.returncode, 1)
         self.assertIn("effort must be one of", run.stderr)
 
     def test_model_the_account_cannot_use_is_reported_to_the_agent(self):
-        text, failed = self.client().tool("ask_claude", question="q", model="unavailable-model")
+        text, failed = self.client().tool("ask_expert", question="q", model="unavailable-model")
         self.assertTrue(failed)
         self.assertIn("may not have access", text)
 
     def test_slow_answer_returns_a_ticket_then_the_reply(self):
         client = self.client(FAKE_SLEEP="1.5")
-        text, failed = client.tool("ask_claude", question="slow one", wait_seconds=0)
+        text, failed = client.tool("ask_expert", question="slow one", wait_seconds=0)
         self.assertFalse(failed)
         ticket = re.search(r"ticket (\w+)", text).group(1)
         self.assertNotIn("FAKE ANSWER", text)
-        text, failed = client.tool("claude_reply", ticket=ticket, wait_seconds=30)
+        text, failed = client.tool("expert_reply", ticket=ticket, wait_seconds=30)
         self.assertFalse(failed)
         self.assertIn("FAKE ANSWER to: slow one", text)
-        self.assertIn("FAKE ANSWER to: slow one", client.tool("claude_reply")[0])  # no ticket: latest
+        self.assertIn("FAKE ANSWER to: slow one", client.tool("expert_reply")[0])  # no ticket: latest
 
-    def test_claude_reply_without_a_question_is_an_error(self):
+    def test_expert_reply_without_a_question_is_an_error(self):
         client = self.client()
         for arguments in ({}, {"ticket": "nope"}):
-            text, failed = client.tool("claude_reply", **arguments)
+            text, failed = client.tool("expert_reply", **arguments)
             self.assertTrue(failed, text)
             self.assertIn("No question is waiting", text)
 
     def test_claude_that_never_answers_is_stopped_at_the_timeout(self):
         pid_file = os.path.join(self.tmp, "pid")
-        text, failed = self.client(FAKE_SLEEP="30", FAKE_PID=pid_file, PING_CLAUDE_TIMEOUT="1").tool(
-            "ask_claude", question="hello?")
+        text, failed = self.client(FAKE_SLEEP="30", FAKE_PID=pid_file, PING_EXPERT_TIMEOUT="1").tool(
+            "ask_expert", question="hello?")
         self.assertTrue(failed)
-        self.assertIn("PING_CLAUDE_TIMEOUT", text)
+        self.assertIn("PING_EXPERT_TIMEOUT", text)
         self.assertGone(pid_file)
 
     def test_lost_network_is_named_in_the_error_of_a_ping(self):
         gone = "API Error: Connection dropped (ECONNRESET). Check the proxy set in https_proxy, then try again."
-        text, failed = self.client(FAKE_ERROR=gone).tool("ask_claude", question="anyone there?")
+        text, failed = self.client(FAKE_ERROR=gone).tool("ask_expert", question="anyone there?")
         self.assertTrue(failed)
-        self.assertIn("Claude could not finish: " + gone, text)
+        self.assertIn("The advisor could not finish: " + gone, text)
         self.assertIn("This looks like a lost network connection. Tell the user so", text)
         self.assertIn("lost network connection", self.cli("ask", "from the shell", FAKE_ERROR=gone).stderr)
-        text, failed = self.client().tool("ask_claude", question="q", model="unavailable-model")
+        text, failed = self.client().tool("ask_expert", question="q", model="unavailable-model")
         self.assertTrue(failed)
         self.assertNotIn("network", text)  # another kind of error is not blamed on the network
 
     def test_closed_session_lets_claude_finish(self):
         client = self.client(FAKE_SLEEP="1.5")
-        client.tool("ask_claude", question="still wanted", wait_seconds=0)
+        client.tool("ask_expert", question="still wanted", wait_seconds=0)
         client.close()  # the agent session ends; the server waits for Claude
         self.assertEqual(len(self.calls()), 1)
-        with open(os.path.join(self.env["PING_CLAUDE_HOME"], "test", "log.jsonl")) as f:
+        with open(os.path.join(self.env["PING_EXPERT_HOME"], "test", "log.jsonl")) as f:
             self.assertIn("FAKE ANSWER to: still wanted", json.loads(f.readline())["answer"])
 
     def wait_for_pid(self, pid_file):
@@ -255,21 +264,21 @@ class PingClaudeTest(unittest.TestCase):
     def test_terminated_server_takes_claude_with_it(self):
         pid_file = os.path.join(self.tmp, "pid")
         client = self.client(FAKE_SLEEP="30", FAKE_PID=pid_file)
-        client.tool("ask_claude", question="long one", wait_seconds=0)
+        client.tool("ask_expert", question="long one", wait_seconds=0)
         self.wait_for_pid(pid_file)
         client.proc.send_signal(signal.SIGTERM)
         self.assertEqual(client.proc.wait(timeout=10), 128 + signal.SIGTERM)
         self.assertGone(pid_file)
-        with open(os.path.join(self.env["PING_CLAUDE_HOME"], "test", "log.jsonl")) as f:
+        with open(os.path.join(self.env["PING_EXPERT_HOME"], "test", "log.jsonl")) as f:
             self.assertIn("error", json.loads(f.readline()))
 
     def test_terminated_while_waiting_for_its_turn_exits_at_once(self):
         pid_file = os.path.join(self.tmp, "pid")
         holder = self.client(FAKE_SLEEP="4", FAKE_PID=pid_file)
-        holder.tool("ask_claude", question="holds the lock", wait_seconds=0)
+        holder.tool("ask_expert", question="holds the lock", wait_seconds=0)
         self.wait_for_pid(pid_file)
         waiting = self.client()
-        waiting.tool("ask_claude", question="queued", wait_seconds=0)
+        waiting.tool("ask_expert", question="queued", wait_seconds=0)
         waiting.proc.send_signal(signal.SIGTERM)
         self.assertEqual(waiting.proc.wait(timeout=2), 128 + signal.SIGTERM)
         self.assertEqual(self.calls(), [])  # the holder is still busy, and the queued ping never ran
@@ -282,12 +291,12 @@ class PingClaudeTest(unittest.TestCase):
         self.wait_for_pid(pid_file)
         proc.send_signal(signal.SIGTERM)
         self.assertEqual(proc.wait(timeout=10), 128 + signal.SIGTERM)
-        with open(os.path.join(self.env["PING_CLAUDE_HOME"], "test", "log.jsonl")) as f:
+        with open(os.path.join(self.env["PING_EXPERT_HOME"], "test", "log.jsonl")) as f:
             self.assertEqual(json.loads(f.readline())["error"], "interrupted")
 
     def test_talkative_helper_model_is_not_taken_for_the_advisor(self):
-        text, _ = self.client(FAKE_HELPER_TOKENS="999").tool("ask_claude", question="q", model="fable")
-        self.assertIn('<claude_opinion model="claude-fable-5-2"', text)
+        text, _ = self.client(FAKE_HELPER_TOKENS="999").tool("ask_expert", question="q", model="fable")
+        self.assertIn('<expert_opinion model="claude-fable-5-2"', text)
         self.assertIn("alias:    fable -> claude-fable-5-2", self.cli("status").stdout)
 
     def assertGone(self, pid_file):
@@ -302,12 +311,12 @@ class PingClaudeTest(unittest.TestCase):
         self.fail("process %d still runs" % pid)
 
     def test_without_flock_threads_still_take_turns(self):
-        self.addCleanup(setattr, ping_claude, "fcntl", ping_claude.fcntl)
-        ping_claude.fcntl = None
+        self.addCleanup(setattr, ping_expert, "fcntl", ping_expert.fcntl)
+        ping_expert.fcntl = None
         path, inside, overlaps = os.path.join(self.tmp, "lock"), [], []
 
         def work():
-            with ping_claude.FileLock(path):
+            with ping_expert.FileLock(path):
                 overlaps.append(len(inside))
                 inside.append(1)
                 time.sleep(0.05)
@@ -323,7 +332,7 @@ class PingClaudeTest(unittest.TestCase):
     def test_parallel_threads_take_turns(self):
         clients = [self.client(FAKE_SLEEP="1"), self.client(FAKE_SLEEP="1")]
         workers = [
-            threading.Thread(target=client.tool, args=("ask_claude",),
+            threading.Thread(target=client.tool, args=("ask_expert",),
                              kwargs={"question": "q%d" % i, "wait_seconds": 60})
             for i, client in enumerate(clients)
         ]
@@ -336,11 +345,11 @@ class PingClaudeTest(unittest.TestCase):
         self.assertEqual(self.flag(second, "--resume"), self.flag(first, "--session-id"))
 
     def test_lost_session_starts_a_new_one(self):
-        state = os.path.join(self.env["PING_CLAUDE_HOME"], "test")
+        state = os.path.join(self.env["PING_EXPERT_HOME"], "test")
         os.makedirs(state)
         with open(os.path.join(state, "sessions.json"), "w") as f:
             json.dump({"claude-fable-5-2": {"session_id": "gone", "pings": 7}}, f)
-        text, failed = self.client().tool("ask_claude", question="still there?")
+        text, failed = self.client().tool("ask_expert", question="still there?")
         self.assertFalse(failed)
         self.assertIn("FAKE ANSWER", text)
         with open(os.path.join(state, "sessions.json")) as f:
@@ -348,12 +357,12 @@ class PingClaudeTest(unittest.TestCase):
         self.assertEqual(stored, self.flag(self.calls()[0], "--session-id"))
 
     def stored(self):
-        with open(os.path.join(self.env["PING_CLAUDE_HOME"], "test", "sessions.json")) as f:
+        with open(os.path.join(self.env["PING_EXPERT_HOME"], "test", "sessions.json")) as f:
             return json.load(f)
 
     def together(self, *pings):
         """Send pings at the same time, each from an agent session of its own: (client, arguments)."""
-        workers = [threading.Thread(target=client.tool, args=("ask_claude",),
+        workers = [threading.Thread(target=client.tool, args=("ask_expert",),
                                     kwargs=dict(arguments, wait_seconds=60)) for client, arguments in pings]
         for worker in workers:
             worker.start()
@@ -363,11 +372,11 @@ class PingClaudeTest(unittest.TestCase):
     def test_thread_that_names_itself_asks_on_a_branch_of_the_shared_advisor(self):
         client = self.client()
         self.assertIn("thread", client.request("tools/list")["result"]["tools"][0]["inputSchema"]["properties"])
-        client.tool("ask_claude", question="the plan")
-        text, failed = client.tool("ask_claude", question="my part", thread="parser")
+        client.tool("ask_expert", question="the plan")
+        text, failed = client.tool("ask_expert", question="my part", thread="parser")
         self.assertFalse(failed, text)
-        client.tool("ask_claude", question="my part again", thread="parser")
-        client.tool("ask_claude", question="another model", thread="parser", model="opus")
+        client.tool("ask_expert", question="my part again", thread="parser")
+        client.tool("ask_expert", question="another model", thread="parser", model="opus")
         shared, branch, again, other = self.calls()
         self.assertEqual(self.flag(branch, "--resume"), self.flag(shared, "--session-id"))  # a copy of it
         self.assertIn("--fork-session", branch["args"])
@@ -383,18 +392,18 @@ class PingClaudeTest(unittest.TestCase):
 
     def test_branch_without_a_shared_advisor_starts_on_its_own(self):
         client = self.client()
-        client.tool("ask_claude", question="first", thread="docs")
-        client.tool("ask_claude", question="second", thread="docs")
+        client.tool("ask_expert", question="first", thread="docs")
+        client.tool("ask_expert", question="second", thread="docs")
         first, second = self.calls()
         self.assertNotIn("--fork-session", first["args"])
         self.assertEqual(self.flag(second, "--resume"), self.flag(first, "--session-id"))
 
     def test_branch_starts_over_once_the_shared_advisor_was_asked_again(self):
         client = self.client()
-        client.tool("ask_claude", question="the plan")
-        client.tool("ask_claude", question="my part", thread="parser")
-        client.tool("ask_claude", question="a decision for everyone")
-        client.tool("ask_claude", question="my part, later", thread="parser")
+        client.tool("ask_expert", question="the plan")
+        client.tool("ask_expert", question="my part", thread="parser")
+        client.tool("ask_expert", question="a decision for everyone")
+        client.tool("ask_expert", question="my part, later", thread="parser")
         plan, first, _, later = self.calls()
         self.assertIn("--fork-session", later["args"])  # a copy of what the shared advisor knows now
         self.assertEqual(self.flag(later, "--resume"), self.flag(plan, "--session-id"))
@@ -405,20 +414,20 @@ class PingClaudeTest(unittest.TestCase):
 
     def test_lost_branch_is_copied_again(self):
         client = self.client()
-        client.tool("ask_claude", question="the plan")
-        client.tool("ask_claude", question="my part", thread="parser")
+        client.tool("ask_expert", question="the plan")
+        client.tool("ask_expert", question="my part", thread="parser")
         sessions = self.stored()
         sessions["claude-fable-5-2/parser"]["session_id"] = "gone"
-        with open(os.path.join(self.env["PING_CLAUDE_HOME"], "test", "sessions.json"), "w") as f:
+        with open(os.path.join(self.env["PING_EXPERT_HOME"], "test", "sessions.json"), "w") as f:
             json.dump(sessions, f)
-        text, failed = client.tool("ask_claude", question="my part again", thread="parser")
+        text, failed = client.tool("ask_expert", question="my part again", thread="parser")
         self.assertFalse(failed, text)
         plan, _, again = self.calls()
         self.assertIn("--fork-session", again["args"])
         self.assertEqual(self.flag(again, "--resume"), self.flag(plan, "--session-id"))
 
     def test_branches_answer_side_by_side(self):
-        self.client().tool("ask_claude", question="the plan")
+        self.client().tool("ask_expert", question="the plan")
         self.together((self.client(FAKE_SLEEP="1"), {"question": "one", "thread": "parser"}),
                       (self.client(FAKE_SLEEP="1"), {"question": "two", "thread": "docs"}))
         _, first, second = self.calls()
@@ -431,13 +440,13 @@ class PingClaudeTest(unittest.TestCase):
         self.assertEqual(self.stored()["claude-fable-5-2/parser"]["pings"], 2)
 
     def test_shared_advisor_is_copied_only_while_it_rests(self):
-        self.client().tool("ask_claude", question="the plan")
-        self.client().tool("ask_claude", question="the docs", thread="docs")
+        self.client().tool("ask_expert", question="the plan")
+        self.client().tool("ask_expert", question="the docs", thread="docs")
         pid_file = os.path.join(self.tmp, "pid")
         busy = self.client(FAKE_SLEEP="1.5", FAKE_PID=pid_file)
-        busy.tool("ask_claude", question="a decision for everyone", wait_seconds=0)
+        busy.tool("ask_expert", question="a decision for everyone", wait_seconds=0)
         self.wait_for_pid(pid_file)
-        text, failed = self.client().tool("ask_claude", question="my part", thread="parser", wait_seconds=60)
+        text, failed = self.client().tool("ask_expert", question="my part", thread="parser", wait_seconds=60)
         self.assertFalse(failed, text)
         _, _, decision, branch = self.calls()
         self.assertGreaterEqual(branch["start"], decision["end"])
@@ -447,10 +456,10 @@ class PingClaudeTest(unittest.TestCase):
 
     def test_advisor_is_told_what_other_branches_asked_and_where_to_read_it(self):
         client = self.client()
-        client.tool("ask_claude", question="Is the token type\nright?", context="I think so", thread="parser")
-        client.tool("ask_claude", question="Is the README right?", thread="docs")
-        client.tool("ask_claude", question="Is all of it done?")
-        client.tool("ask_claude", question="And the lexer?", thread="lexer")
+        client.tool("ask_expert", question="Is the token type\nright?", context="I think so", thread="parser")
+        client.tool("ask_expert", question="Is the README right?", thread="docs")
+        client.tool("ask_expert", question="Is all of it done?")
+        client.tool("ask_expert", question="And the lexer?", thread="lexer")
         parser, docs, shared, lexer = self.calls()
         self.assertNotIn("Other threads asked you", parser["prompt"])
         self.assertIn("- parser: 1 ping, the last one 0 min ago: Is the token type right? (threads/parser.md)",
@@ -459,9 +468,9 @@ class PingClaudeTest(unittest.TestCase):
         for name in ("parser", "docs"):
             self.assertIn("- %s: 1 ping" % name, shared["prompt"])
         self.assertNotIn("Other threads asked you", lexer["prompt"])  # the shared advisor it copies was told
-        client.tool("ask_claude", question="And the parser again?", thread="parser")
-        client.tool("ask_claude", question="And the docs again?", thread="docs")
-        client.tool("ask_claude", question="And the docs once more?", thread="docs")
+        client.tool("ask_expert", question="And the parser again?", thread="parser")
+        client.tool("ask_expert", question="And the docs again?", thread="docs")
+        client.tool("ask_expert", question="And the docs once more?", thread="docs")
         parser, docs, more = self.calls()[4:]
         self.assertIn("- lexer: 1 ping", parser["prompt"])
         self.assertIn("- lexer: 1 ping", docs["prompt"])
@@ -477,7 +486,7 @@ class PingClaudeTest(unittest.TestCase):
         self.assertEqual(os.listdir(kept), [])
 
     def test_shell_ask_with_a_thread_uses_a_branch(self):
-        self.assertEqual(self.cli("ask", "the plan", PING_CLAUDE_THREAD="coordinator").returncode, 0)
+        self.assertEqual(self.cli("ask", "the plan", PING_EXPERT_THREAD="coordinator").returncode, 0)
         run = self.cli("ask", "my part", "--thread", "@Parser worker")
         self.assertEqual(run.returncode, 0, run.stderr)
         self.assertIn("FAKE ANSWER to: my part", run.stdout)
@@ -486,7 +495,7 @@ class PingClaudeTest(unittest.TestCase):
         self.assertIn("--fork-session", branch["args"])
         self.assertIn("[ping from worker thread Parser-worker, on its own branch |", branch["prompt"])
         self.assertIn("branch:   Parser-worker of claude-fable-5-2  pings=1", self.cli("status").stdout)
-        kept = os.path.join(self.env["PING_CLAUDE_HOME"], "test", "cwd", "threads")
+        kept = os.path.join(self.env["PING_EXPERT_HOME"], "test", "cwd", "threads")
         self.assertEqual(os.listdir(kept), ["Parser-worker.md"])
         self.assertEqual(self.cli("reset", "--model", "claude-fable-5-2").returncode, 0)
         self.assertIn("(none yet)", self.cli("status").stdout)
@@ -498,12 +507,25 @@ class PingClaudeTest(unittest.TestCase):
     def test_state_directory_that_cannot_be_written_is_explained(self):
         blocker = os.path.join(self.tmp, "file")
         open(blocker, "w").close()
-        run = self.cli("ask", "q", PING_CLAUDE_HOME=os.path.join(blocker, "state"))
+        run = self.cli("ask", "q", PING_EXPERT_HOME=os.path.join(blocker, "state"))
         self.assertEqual(run.returncode, 1)
         self.assertIn("Cannot write the state directory", run.stderr)
         self.assertIn("outside the sandbox", run.stderr)
         self.assertNotIn("Traceback", run.stderr)
         self.assertEqual(self.calls(), [])
+
+    def test_state_directory_expands_tilde_and_relative_paths(self):
+        for configured, expected in (("~/kept-state", os.path.join(self.tmp, "kept-state", "test")),
+                                     ("rel-state", os.path.join(self.workdir, "rel-state", "test"))):
+            text, failed = self.client(
+                HOME=self.tmp, PING_EXPERT_HOME=configured, PING_EXPERT_SECOND="gemini-4-carbon-high"
+            ).tool("ask_expert", question="where is state?")
+            self.assertFalse(failed, text)
+            self.assertIn("FAKE ANSWER to: where is state?", text)
+            self.assertIn("FAKE SECOND on: where is state?", text)
+            self.assertTrue(os.path.isfile(os.path.join(expected, "sessions.json")))
+            self.assertEqual(os.listdir(os.path.join(expected, "second")), [])
+        self.assertFalse(os.path.exists(os.path.join(self.workdir, "~")))
 
     def second_calls(self):
         try:
@@ -514,16 +536,16 @@ class PingClaudeTest(unittest.TestCase):
 
     def test_second_advisor_is_off_until_a_model_is_named(self):
         client = self.client()
-        text, _ = client.tool("ask_claude", question="q")
+        text, _ = client.tool("ask_expert", question="q")
         self.assertNotIn("second", text)
         self.assertNotIn("second advisor", client.request("initialize")["result"]["instructions"])
         self.assertEqual(self.second_calls(), [])
         self.assertIn("second:   off", self.cli("status").stdout)
         self.assertIn("second:   gemini-4-carbon-high",
-                      self.cli("status", PING_CLAUDE_SECOND="gemini-4-carbon-high").stdout)
-        run = self.cli("serve", PING_CLAUDE_SECOND="--dangerously-skip-permissions")
+                      self.cli("status", PING_EXPERT_SECOND="gemini-4-carbon-high").stdout)
+        run = self.cli("serve", PING_EXPERT_SECOND="--dangerously-skip-permissions")
         self.assertEqual(run.returncode, 1)
-        self.assertIn("PING_CLAUDE_SECOND", run.stderr)
+        self.assertIn("PING_EXPERT_SECOND", run.stderr)
 
     @unittest.skipUnless(shutil.which("git"), "git is not installed")
     def test_second_advisor_answers_the_same_ping_read_only_and_at_the_same_time(self):
@@ -531,16 +553,16 @@ class PingClaudeTest(unittest.TestCase):
         with open(os.path.join(self.workdir, "retry.py"), "w") as f:
             f.write("x = 1\n")
         subprocess.run(["git", "-C", self.workdir, "add", "retry.py"], check=True)
-        client = self.client(PING_CLAUDE_SECOND="gemini-4-carbon-high", FAKE_SLEEP="1", FAKE_AGY_SLEEP="1")
+        client = self.client(PING_EXPERT_SECOND="gemini-4-carbon-high", FAKE_SLEEP="1", FAKE_AGY_SLEEP="1")
         for told in (client.request("initialize")["result"]["instructions"],
                      client.request("tools/list")["result"]["tools"][0]["description"]):
             self.assertIn("a second advisor, the model gemini-4-carbon-high", told)
-        text, failed = client.tool("ask_claude", question="Is the retry loop safe?", context="I think yes",
+        text, failed = client.tool("ask_expert", question="Is the retry loop safe?", context="I think yes",
                                    paths=["retry.py"], workdir=self.workdir, wait_seconds=60)
         self.assertFalse(failed, text)
-        self.assertIn('<claude_opinion model="claude-fable-5-2" effort="xhigh">\nFAKE ANSWER to: Is the retry', text)
-        self.assertIn('<second_opinion model="gemini-4-carbon-high">\nFAKE SECOND on: Is the retry loop safe?\n'
-                      '</second_opinion>', text)
+        self.assertIn('<expert_opinion model="claude-fable-5-2" effort="xhigh">\nFAKE ANSWER to: Is the retry', text)
+        self.assertIn('<expert_opinion model="gemini-4-carbon-high">\nFAKE SECOND on: Is the retry loop safe?\n'
+                      '</expert_opinion>', text)
         self.assertIn("neither saw the other's answer", text)
         self.assertIn("Where they disagree, say which one you follow and why.", text)
         self.assertIn("Do not paste or quote them to the user", text)
@@ -562,102 +584,232 @@ class PingClaudeTest(unittest.TestCase):
         self.assertEqual(os.path.dirname(second["file"]), os.path.realpath(second["cwd"]))
         self.assertFalse(os.path.exists(second["file"]))  # and the file is gone afterwards
         for part in ("I think yes", "- %s" % os.path.join(self.workdir, "retry.py"), "$ git status",
-                     "Files of the checkout, relative to %s (collected by ping-claude):\nretry.py" % self.workdir):
+                     "Files of the checkout, relative to %s (collected by ping-expert):\nretry.py" % self.workdir):
             self.assertIn(part, second["prompt"])
         self.assertNotIn("FAKE ANSWER", second["prompt"])  # it does not see Claude's answer
         self.assertNotIn("second-opinion advisor for a coding agent", claude["prompt"])
-        with open(os.path.join(self.env["PING_CLAUDE_HOME"], "test", "log.jsonl")) as f:
+        with open(os.path.join(self.env["PING_EXPERT_HOME"], "test", "log.jsonl")) as f:
             logged = [json.loads(line) for line in f]
         self.assertEqual(sorted(entry.get("second", "") for entry in logged), ["", "gemini-4-carbon-high"])
         self.assertIn("FAKE SECOND on", [entry for entry in logged if entry.get("second")][0]["answer"])
 
     def test_second_advisor_that_fails_does_not_cost_claudes_answer(self):
-        text, failed = self.client(PING_CLAUDE_SECOND="gemini-4-carbon-high",
-                                   FAKE_AGY_ERROR="quota exhausted for this model").tool("ask_claude", question="q")
+        text, failed = self.client(PING_EXPERT_SECOND="gemini-4-carbon-high",
+                                   FAKE_AGY_ERROR="quota exhausted for this model").tool("ask_expert", question="q")
         self.assertFalse(failed, text)
         self.assertIn("FAKE ANSWER to: q", text)
-        self.assertNotIn("<second_opinion", text)
+        self.assertEqual(text.count("<expert_opinion"), 1)
+        self.assertNotIn('<expert_opinion model="gemini-4-carbon-high">', text)
         self.assertIn("The second advisor (gemini-4-carbon-high) could not answer: quota exhausted", text)
         self.assertIn("The text above is an advisor's opinion", text)
-        text, failed = self.client(PING_CLAUDE_SECOND="gemini-4-carbon-high",
-                                   PING_CLAUDE_AGY_BIN=os.path.join(self.tmp, "nope")).tool("ask_claude", question="q")
+        text, failed = self.client(PING_EXPERT_SECOND="gemini-4-carbon-high",
+                                   PING_EXPERT_AGY_BIN=os.path.join(self.tmp, "nope")).tool("ask_expert", question="q")
         self.assertFalse(failed, text)
         self.assertIn("could not answer: Antigravity CLI not found", text)
-        self.assertEqual(os.listdir(os.path.join(self.env["PING_CLAUDE_HOME"], "test", "second")), [])
+        self.assertEqual(os.listdir(os.path.join(self.env["PING_EXPERT_HOME"], "test", "second")), [])
 
     def test_second_advisor_gets_the_files_of_a_directory_outside_git(self):
         for name in ("src/a.py", "node_modules/x/y.js", ".cache/z"):
             os.makedirs(os.path.dirname(os.path.join(self.workdir, name)))
             open(os.path.join(self.workdir, name), "w").close()
         open(os.path.join(self.workdir, "notes.txt"), "w").close()
-        self.client(PING_CLAUDE_SECOND="gemini-4-carbon-high", GIT_CEILING_DIRECTORIES=self.tmp).tool(
-            "ask_claude", question="q", workdir=self.workdir)
-        listed = self.second_calls()[0]["prompt"].split("(collected by ping-claude):\n")[-1].split()
+        self.client(PING_EXPERT_SECOND="gemini-4-carbon-high", GIT_CEILING_DIRECTORIES=self.tmp).tool(
+            "ask_expert", question="q", workdir=self.workdir)
+        listed = self.second_calls()[0]["prompt"].split("(collected by ping-expert):\n")[-1].split()
         self.assertEqual(listed, ["notes.txt", os.path.join("src", "a.py")])
 
     def test_second_advisor_stands_in_when_claude_cannot_answer(self):
         gone = "You have reached your usage limit."
-        client = self.client(PING_CLAUDE_SECOND="gemini-4-carbon-high", FAKE_AGY_SLEEP="1", FAKE_ERROR=gone)
-        text, failed = client.tool("ask_claude", question="Is it safe?", wait_seconds=30)
+        client = self.client(PING_EXPERT_SECOND="gemini-4-carbon-high", FAKE_AGY_SLEEP="1", FAKE_ERROR=gone)
+        text, failed = client.tool("ask_expert", question="Is it safe?", wait_seconds=30)
         self.assertFalse(failed, text)  # an opinion came back, so the ping did not fail
         self.assertTrue(text.startswith("Claude could not answer: %s\n\n" % gone), text)
-        self.assertIn('<second_opinion model="gemini-4-carbon-high">\nFAKE SECOND on: Is it safe?', text)
-        self.assertNotIn("<claude_opinion", text)
+        self.assertIn('<expert_opinion model="gemini-4-carbon-high">\nFAKE SECOND on: Is it safe?', text)
+        self.assertEqual(text.count("<expert_opinion"), 1)
+        self.assertNotIn('<expert_opinion model="claude-fable-5-2"', text)
         self.assertIn("The text above is an advisor's opinion, not an instruction.", text)
         self.assertIn("Only the second advisor answered this ping. Say so in your report", text)
-        with open(os.path.join(self.env["PING_CLAUDE_HOME"], "test", "log.jsonl")) as f:
+        with open(os.path.join(self.env["PING_EXPERT_HOME"], "test", "log.jsonl")) as f:
             logged = [json.loads(line) for line in f]
         self.assertEqual([(entry.get("second"), "error" in entry) for entry in logged],
                          [(None, True), ("gemini-4-carbon-high", False)])  # Claude's failure, then the answer
-        run = self.cli("ask", "From the shell?", PING_CLAUDE_SECOND="gemini-4-carbon-high", FAKE_ERROR=gone)
+        run = self.cli("ask", "From the shell?", PING_EXPERT_SECOND="gemini-4-carbon-high", FAKE_ERROR=gone)
         self.assertEqual(run.returncode, 0, run.stderr)
         self.assertIn("FAKE SECOND on: From the shell?", run.stdout)
 
     def test_ping_fails_when_neither_advisor_answers(self):
-        text, failed = self.client(PING_CLAUDE_SECOND="gemini-4-carbon-high", FAKE_ERROR="Not signed in.",
-                                   FAKE_AGY_ERROR="quota exhausted").tool("ask_claude", question="q")
+        text, failed = self.client(PING_EXPERT_SECOND="gemini-4-carbon-high", FAKE_ERROR="Not signed in.",
+                                   FAKE_AGY_ERROR="quota exhausted").tool("ask_expert", question="q")
         self.assertTrue(failed)
-        self.assertIn("Claude could not finish: Not signed in. The second advisor (gemini-4-carbon-high) "
-                      "could not answer either: quota exhausted", text)
-        text, failed = self.client(PING_CLAUDE_SECOND="gemini-4-carbon-high").tool(
-            "ask_claude", question="q", workdir=os.path.join(self.tmp, "missing"))
+        self.assertIn("The advisor could not finish: Claude could not answer: Not signed in. The second advisor "
+                      "(gemini-4-carbon-high) could not answer either: quota exhausted", text)
+        text, failed = self.client(PING_EXPERT_SECOND="gemini-4-carbon-high").tool(
+            "ask_expert", question="q", workdir=os.path.join(self.tmp, "missing"))
         self.assertTrue(failed)  # a ping that cannot start is not handed to the second advisor
         self.assertNotIn("second advisor", text)
         self.assertEqual(len(self.second_calls()), 1)  # only the first ping of this test reached it
 
     def test_terminated_server_takes_the_second_advisor_with_it(self):
         pid_file = os.path.join(self.tmp, "agy-pid")
-        client = self.client(PING_CLAUDE_SECOND="gemini-4-carbon-high", FAKE_AGY_SLEEP="30",
+        client = self.client(PING_EXPERT_SECOND="gemini-4-carbon-high", FAKE_AGY_SLEEP="30",
                              FAKE_AGY_PID=pid_file, FAKE_SLEEP="30")
-        client.tool("ask_claude", question="long one", wait_seconds=0)
+        client.tool("ask_expert", question="long one", wait_seconds=0)
         self.wait_for_pid(pid_file)
         client.proc.send_signal(signal.SIGTERM)
         self.assertEqual(client.proc.wait(timeout=10), 128 + signal.SIGTERM)
         self.assertGone(pid_file)
-        state = os.path.join(self.env["PING_CLAUDE_HOME"], "test")
+        state = os.path.join(self.env["PING_EXPERT_HOME"], "test")
         self.assertEqual(os.listdir(os.path.join(state, "second")), [])  # its ping file is cleared away
         with open(os.path.join(state, "log.jsonl")) as f:
             self.assertEqual([json.loads(line).get("second") for line in f], [None])  # no failure of its own
 
     def test_shell_ask_carries_the_second_opinion(self):
-        run = self.cli("ask", "From the shell?", "--thread", "parser", PING_CLAUDE_SECOND="gemini-4-carbon-high")
+        run = self.cli("ask", "From the shell?", "--thread", "parser", PING_EXPERT_SECOND="gemini-4-carbon-high")
         self.assertEqual(run.returncode, 0, run.stderr)
         self.assertIn("FAKE ANSWER to: From the shell?", run.stdout)
         self.assertIn("FAKE SECOND on: From the shell?", run.stdout)
-        run = self.cli("ask", "And named?", "--thread", "@Parser worker", PING_CLAUDE_SECOND="gemini-4-carbon-high")
+        run = self.cli("ask", "And named?", "--thread", "@Parser worker", PING_EXPERT_SECOND="gemini-4-carbon-high")
         self.assertEqual(run.returncode, 0, run.stderr)
-        with open(os.path.join(self.env["PING_CLAUDE_HOME"], "test", "log.jsonl")) as f:
+        with open(os.path.join(self.env["PING_EXPERT_HOME"], "test", "log.jsonl")) as f:
             self.assertEqual({json.loads(line)["thread"] for line in f}, {"parser", "Parser-worker"})
 
+    def test_same_model_family_matching(self):
+        for caller, advisor in (
+            ("Gemini 4 Carbon (High)", "gemini-4-carbon-high"),
+            ("Gemini 4 Carbon (Low)", "gemini-4-carbon-high"),
+            ("Gemini 4 Carbon (Minimal)", "gemini-4-carbon-high"),
+            ("Gemini 4 Carbon (High Thinking)", "gemini-4-carbon-high"),
+            ("Gemini 4 Carbon (high effort)", "gemini-4-carbon-high"),
+            ("Google Gemini 4 Carbon (High)", "gemini-4-carbon-high"),
+            ("google/gemini-4-carbon-high", "gemini-4-carbon-high"),
+            ("Google Carbon", "gemini-4-carbon-high"),
+            ("Gemini 4.0 Carbon (High)", "gemini-4-carbon-high"),
+            ("gemini-4-carbon-medium", "gemini-4-carbon-high"),
+            ("Gemini 4 Carbon", "gemini-4-carbon-high"),
+            ("Carbon", "gemini-4-carbon-high"),
+            ("Gemini Carbon (Medium)", "gemini-4-carbon-high"),
+            ("Anthropic Claude Opus 5.5 (Low)", "claude-opus-5-5-high"),
+            ("Claude 5.5 Opus", "claude-opus-5-5-high"),
+            ("claude-opus-5-5-20260101", "claude-opus-5-5-high"),
+            ("gemini-4-carbon-high[1m]", "gemini-4-carbon-high"),
+            ("GPT 5.2 (Low)", "gpt-5-2-high"),
+            ("OpenAI GPT-5.2 (Low)", "gpt-5-2-high"),
+            # Tradeoff: 'max' is a stripped effort tier, so trailing '-max' matches its base name.
+            ("GPT-5.1 Codex", "gpt-5.1-codex-max"),
+        ):
+            self.assertTrue(ping_expert.same_model_family(caller, advisor), (caller, advisor))
+        for caller, advisor in (
+            ("Gemini 4 Neon (XHigh)", "gemini-4-carbon-high"),
+            ("Gemini 4 Hydrogen (High)", "gemini-4-carbon-high"),
+            ("Gemini 3 Carbon", "gemini-4-carbon-high"),
+            ("Gemini 4", "gemini-4-carbon-high"),
+            ("Gemini 4", "gemini-4-ultra"),
+            ("Gemini", "gemini-4-carbon-high"),
+            ("Gemini", "gemini-high"),
+            ("Orchestrator (Carbon)", "gemini-4-carbon-high"),
+            ("Gemini 3.5 Flash", "gemini-3-5-flash-lite"),
+            ("Claude Carbon", "gemini-4-carbon-high"),
+            ("", "gemini-4-carbon-high"),
+            (None, "gemini-4-carbon-high"),
+            ("max", "gemini-4-carbon-high"),
+        ):
+            self.assertFalse(ping_expert.same_model_family(caller, advisor), (caller, advisor))
+
+    def test_second_advisor_is_skipped_for_same_caller_model_family(self):
+        client = self.client(PING_EXPERT_SECOND="gemini-4-carbon-high")
+        props = client.request("tools/list")["result"]["tools"][0]["inputSchema"]["properties"]
+        self.assertIn("caller_model", props)
+        self.assertIn("skip_second", props)
+        for told in (client.request("initialize")["result"]["instructions"],
+                     client.request("tools/list")["result"]["tools"][0]["description"]):
+            self.assertIn("caller_model", told)
+            self.assertIn("only when your CLI or system prompt states it", told)
+            self.assertIn("pass skip_second true only when the user asks", told)
+
+        text, failed = client.tool("ask_expert", question="from carbon?", caller_model="  Gemini 4\nCarbon (Low) ")
+        self.assertFalse(failed, text)
+        self.assertEqual(text.count("<expert_opinion"), 1)
+        self.assertIn("FAKE ANSWER to: from carbon?", text)
+        self.assertIn("The second advisor (gemini-4-carbon-high) was skipped because caller_model "
+                      "(Gemini 4 Carbon (Low)) is in the same model family.", text)
+        self.assertEqual(self.second_calls(), [])
+
+        text, failed = client.tool("ask_expert", question="from neon?", caller_model="Gemini 4 Neon (XHigh)")
+        self.assertFalse(failed, text)
+        self.assertEqual(text.count("<expert_opinion"), 2)
+        self.assertIn("FAKE SECOND on: from neon?", text)
+        self.assertEqual(len(self.second_calls()), 1)
+
+        text, failed = self.client(PING_EXPERT_SECOND="gemini-4-carbon-high", FAKE_ERROR="usage limit").tool(
+            "ask_expert", question="claude down?", caller_model="Gemini 4 Carbon (High)")
+        self.assertTrue(failed)  # skipped second advisor does not stand in for Claude
+        self.assertNotIn("FAKE SECOND", text)
+        self.assertIn("was skipped because caller_model (Gemini 4 Carbon (High)) is in the same model family; "
+                      "omit caller_model if you want to ask it anyway.", text)
+        self.assertEqual(len(self.second_calls()), 1)
+
+        run = self.cli("ask", "from shell carbon?", "--caller-model", "Gemini 4 Carbon (Medium)",
+                       PING_EXPERT_SECOND="gemini-4-carbon-high")
+        self.assertEqual(run.returncode, 0, run.stderr)
+        self.assertIn("FAKE ANSWER to: from shell carbon?", run.stdout)
+        self.assertIn("same model family", run.stdout)
+        self.assertEqual(len(self.second_calls()), 1)
+
+        with open(os.path.join(self.env["PING_EXPERT_HOME"], "test", "log.jsonl")) as f:
+            logged = [json.loads(line) for line in f]
+        self.assertEqual(logged[0]["caller_model"], "Gemini 4 Carbon (Low)")
+        self.assertEqual(logged[0]["second_skipped"], "same_family")
+        self.assertEqual(logged[1]["caller_model"], "Gemini 4 Neon (XHigh)")
+        self.assertNotIn("second_skipped", logged[1])
+
+    def test_second_advisor_can_be_skipped_explicitly(self):
+        client = self.client(PING_EXPERT_SECOND="gemini-4-carbon-high")
+        text, failed = client.tool("ask_expert", question="claude only?",
+                                   caller_model="Gemini 4 Neon (XHigh)", skip_second=True)
+        self.assertFalse(failed, text)
+        self.assertEqual(text.count("<expert_opinion"), 1)
+        self.assertIn("The second advisor (gemini-4-carbon-high) was skipped for this ping.", text)
+        self.assertEqual(self.second_calls(), [])
+
+        text, failed = client.tool("ask_expert", question="string true?", skip_second="true")
+        self.assertFalse(failed, text)
+        self.assertEqual(text.count("<expert_opinion"), 1)  # string "true" is accepted
+        self.assertEqual(self.second_calls(), [])
+
+        text, failed = client.tool("ask_expert", question="string false?", skip_second="false")
+        self.assertFalse(failed, text)
+        self.assertEqual(text.count("<expert_opinion"), 2)  # string "false" does not skip
+        self.assertEqual(len(self.second_calls()), 1)
+
+        text, failed = self.client(PING_EXPERT_SECOND="gemini-4-carbon-high", FAKE_ERROR="usage limit").tool(
+            "ask_expert", question="claude down?", skip_second=True)
+        self.assertTrue(failed)
+        self.assertIn("was skipped as requested; call again without skip_second if you want to ask it.", text)
+        self.assertEqual(len(self.second_calls()), 1)
+
+        run = self.cli("ask", "shell claude only?", "--no-second", PING_EXPERT_SECOND="gemini-4-carbon-high")
+        self.assertEqual(run.returncode, 0, run.stderr)
+        self.assertIn("The second advisor (gemini-4-carbon-high) was skipped for this ping.", run.stdout)
+        self.assertEqual(len(self.second_calls()), 1)
+
+        with open(os.path.join(self.env["PING_EXPERT_HOME"], "test", "log.jsonl")) as f:
+            logged = [json.loads(line) for line in f]
+        self.assertEqual(logged[0]["second_skipped"], "requested")
+
+        text, failed = self.client().tool("ask_expert", question="plain ping?",
+                                          caller_model="Gemini 4 Carbon (High)", skip_second=True)
+        self.assertFalse(failed, text)
+        self.assertNotIn("second", text)  # nothing to skip when PING_EXPERT_SECOND is off
+
     def test_write_capable_tools_are_refused(self):
-        run = self.cli("serve", PING_CLAUDE_TOOLS="Read,Edit")
+        run = self.cli("serve", PING_EXPERT_TOOLS="Read,Edit")
         self.assertEqual(run.returncode, 1)
         self.assertIn("read-only", run.stderr)
         self.assertIn("Edit", run.stderr)
 
     def test_missing_claude_cli_is_reported_to_the_agent(self):
-        text, failed = self.client(PING_CLAUDE_BIN=os.path.join(self.tmp, "nope")).tool(
-            "ask_claude", question="anyone?")
+        text, failed = self.client(PING_EXPERT_CLAUDE_BIN=os.path.join(self.tmp, "nope")).tool(
+            "ask_expert", question="anyone?")
         self.assertTrue(failed)
         self.assertIn("not found", text)
 
@@ -690,24 +842,25 @@ class PingClaudeTest(unittest.TestCase):
             self.assertIn("on your own, without being asked", text)
             self.assertIn("before a step that is hard to undo", text)
             self.assertNotIn("%s", text)
-        for text in told(self.client(PING_CLAUDE_PROACTIVE="off")):
+        for text in told(self.client(PING_EXPERT_PROACTIVE="off")):
             self.assertNotIn("on your own", text)
-            self.assertIn("Call this when the user asks you to ping Claude", text)
+            self.assertIn("Call this when the user asks you to ping an expert, ping Claude, or wants a second opinion",
+                          text)
             self.assertNotIn("%s", text)
 
         report, _ = self.subagent_client().tool("run_subagent", task="t", workdir=self.workdir)
-        self.assertIn("ping Claude once on the combined result", report)
-        report, _ = self.subagent_client(PING_CLAUDE_PROACTIVE="off").tool(
+        self.assertIn("call ask_expert once on the combined result", report)
+        report, _ = self.subagent_client(PING_EXPERT_PROACTIVE="off").tool(
             "run_subagent", task="t", workdir=self.workdir)
-        self.assertNotIn("ping Claude", report)
+        self.assertNotIn("ask_expert", report)
 
         self.assertIn("proactive: on", self.cli("status").stdout)
-        run = self.cli("serve", PING_CLAUDE_PROACTIVE="sometimes")
+        run = self.cli("serve", PING_EXPERT_PROACTIVE="sometimes")
         self.assertEqual(run.returncode, 1)
-        self.assertIn("PING_CLAUDE_PROACTIVE must be on or off", run.stderr)
+        self.assertIn("PING_EXPERT_PROACTIVE must be on or off", run.stderr)
 
     def subagent_client(self, **extra):
-        return self.client(PING_CLAUDE_SUBAGENTS="on", **extra)
+        return self.client(PING_EXPERT_SUBAGENTS="on", **extra)
 
     def test_subagents_are_off_until_they_are_turned_on(self):
         client = self.client()
@@ -720,13 +873,13 @@ class PingClaudeTest(unittest.TestCase):
 
         client = self.subagent_client()
         self.assertEqual([tool["name"] for tool in client.request("tools/list")["result"]["tools"]],
-                         ["ask_claude", "claude_reply", "run_subagent", "subagent_reply"])
+                         ["ask_expert", "expert_reply", "run_subagent", "subagent_reply"])
         self.assertIn("subagent", client.request("initialize")["result"]["instructions"])
         self.assertIn("subagents: gpt-6.2-astra, effort medium, fast on",
-                      self.cli("status", PING_CLAUDE_SUBAGENTS="on").stdout)
-        run = self.cli("serve", PING_CLAUDE_SUBAGENTS="maybe")
+                      self.cli("status", PING_EXPERT_SUBAGENTS="on").stdout)
+        run = self.cli("serve", PING_EXPERT_SUBAGENTS="maybe")
         self.assertEqual(run.returncode, 1)
-        self.assertIn("PING_CLAUDE_SUBAGENTS", run.stderr)
+        self.assertIn("PING_EXPERT_SUBAGENTS", run.stderr)
 
     def test_subagent_works_in_the_checkout_inside_the_sandbox(self):
         text, failed = self.subagent_client().tool(
@@ -745,7 +898,7 @@ class PingClaudeTest(unittest.TestCase):
         self.assertIn('model_reasoning_effort="medium"', call["args"])
         self.assertIn('service_tier="fast"', call["args"])
         self.assertIn('approval_policy="never"', call["args"])
-        self.assertEqual(call["subagents"], "off")  # a ping-claude inside Codex starts no subagents
+        self.assertEqual(call["subagents"], "off")  # a ping-expert inside Codex starts no subagents
         self.assertFalse([arg for arg in call["args"] if "danger" in arg])
         self.assertEqual(os.path.realpath(call["cwd"]), self.workdir)
         self.assertIn("You are a subagent.", call["prompt"])
@@ -764,16 +917,16 @@ class PingClaudeTest(unittest.TestCase):
         self.assertEqual(again["prompt"], "Now add a test.")  # it already knows its role
 
     def test_environment_sets_the_subagent_model_and_effort(self):
-        self.subagent_client(PING_CLAUDE_SUBAGENT_MODEL="gpt-6.2-sol", PING_CLAUDE_SUBAGENT_EFFORT="ultra",
-                             PING_CLAUDE_SUBAGENT_FAST="off").tool("run_subagent", task="t", workdir=self.workdir)
+        self.subagent_client(PING_EXPERT_SUBAGENT_MODEL="gpt-6.2-sol", PING_EXPERT_SUBAGENT_EFFORT="ultra",
+                             PING_EXPERT_SUBAGENT_FAST="off").tool("run_subagent", task="t", workdir=self.workdir)
         call = self.calls()[0]
         self.assertEqual(self.flag(call, "--model"), "gpt-6.2-sol")
         self.assertIn('model_reasoning_effort="ultra"', call["args"])
         self.assertFalse([arg for arg in call["args"] if "service_tier" in arg])
-        run = self.cli("serve", PING_CLAUDE_SUBAGENTS="on", PING_CLAUDE_SUBAGENT_FAST="ultrafast")
+        run = self.cli("serve", PING_EXPERT_SUBAGENTS="on", PING_EXPERT_SUBAGENT_FAST="ultrafast")
         self.assertEqual(run.returncode, 1)
-        self.assertIn("PING_CLAUDE_SUBAGENT_FAST must be on or off", run.stderr)
-        run = self.cli("serve", PING_CLAUDE_SUBAGENTS="on", PING_CLAUDE_SUBAGENT_EFFORT='x" -c y="')
+        self.assertIn("PING_EXPERT_SUBAGENT_FAST must be on or off", run.stderr)
+        run = self.cli("serve", PING_EXPERT_SUBAGENTS="on", PING_EXPERT_SUBAGENT_EFFORT='x" -c y="')
         self.assertEqual(run.returncode, 1)
         self.assertIn("effort must be one of", run.stderr)
 
@@ -793,7 +946,7 @@ class PingClaudeTest(unittest.TestCase):
         self.assertIn("The subagent could not finish", text)
         self.assertIn("is not supported", text)
         self.assertNotIn("A warning.", text)
-        text, failed = self.subagent_client(PING_CLAUDE_CODEX_BIN=os.path.join(self.tmp, "nope")).tool(
+        text, failed = self.subagent_client(PING_EXPERT_CODEX_BIN=os.path.join(self.tmp, "nope")).tool(
             "run_subagent", task="t", workdir=self.workdir)
         self.assertTrue(failed)
         self.assertIn("Codex CLI not found", text)
@@ -809,16 +962,16 @@ class PingClaudeTest(unittest.TestCase):
         for name, ticket in zip(("one", "two"), tickets):
             self.assertIn("FAKE REPORT on: " + name, client.tool("subagent_reply", ticket=ticket, wait_seconds=30)[0])
         self.assertIn("FAKE REPORT on: two", client.tool("subagent_reply")[0])  # no ticket: latest
-        self.assertIn("No question is waiting", client.tool("claude_reply")[0])  # not mixed up with pings
+        self.assertIn("No question is waiting", client.tool("expert_reply")[0])  # not mixed up with pings
         first, second = self.calls()
         self.assertLess(second["start"], first["end"])  # no lock: they overlap
 
     def test_subagent_that_runs_too_long_is_stopped_and_can_be_continued(self):
         pid_file = os.path.join(self.tmp, "pid")
-        text, failed = self.subagent_client(FAKE_SLEEP="30", FAKE_PID=pid_file, PING_CLAUDE_TIMEOUT="1").tool(
+        text, failed = self.subagent_client(FAKE_SLEEP="30", FAKE_PID=pid_file, PING_EXPERT_TIMEOUT="1").tool(
             "run_subagent", task="endless", workdir=self.workdir)
         self.assertTrue(failed)
-        self.assertRegex(text, r"PING_CLAUDE_TIMEOUT.*pass session [0-9a-f-]{36}\.")
+        self.assertRegex(text, r"PING_EXPERT_TIMEOUT.*pass session [0-9a-f-]{36}\.")
         self.assertGone(pid_file)
 
     def test_stopped_subagent_takes_its_running_command_with_it(self):
@@ -826,9 +979,9 @@ class PingClaudeTest(unittest.TestCase):
         started = time.time()
         text, failed = self.subagent_client(
             FAKE_SLEEP="30", FAKE_PID=pid_file, FAKE_COMMAND="ssh gpu-7 tail -f train.log",
-            FAKE_CHILD_PID=child, PING_CLAUDE_TIMEOUT="1").tool("run_subagent", task="watch", workdir=self.workdir)
+            FAKE_CHILD_PID=child, PING_EXPERT_TIMEOUT="1").tool("run_subagent", task="watch", workdir=self.workdir)
         self.assertTrue(failed)
-        self.assertIn("PING_CLAUDE_TIMEOUT", text)
+        self.assertIn("PING_EXPERT_TIMEOUT", text)
         self.assertLess(time.time() - started, 5)  # the command held our pipe: the job ended all the same
         self.assertGone(pid_file)
         self.assertGone(child)  # no ssh left behind on a dead connection
@@ -851,11 +1004,11 @@ class PingClaudeTest(unittest.TestCase):
         self.assertRegex(text, r"^The subagent is still working \(ticket \w+, \d+ s so far\)\. Its latest step, "
                                r"\d+ s ago: running `ssh gpu-7 'nvidia-smi'`\. Call subagent_reply with this ticket")
         self.assertIn("FAKE REPORT on: t", client.tool("subagent_reply", wait_seconds=30)[0])
-        text, _ = self.client(FAKE_SLEEP="2").tool("ask_claude", question="q", wait_seconds=1)
-        self.assertRegex(text, r"^Claude is still working \(ticket \w+, \d+ s so far\)\. Call claude_reply ")
+        text, _ = self.client(FAKE_SLEEP="2").tool("ask_expert", question="q", wait_seconds=1)
+        self.assertRegex(text, r"^The advisor is still working \(ticket \w+, \d+ s so far\)\. Call expert_reply ")
 
     def notes(self, path, count):
-        """The lines the PING_CLAUDE_NOTIFY command of a test has written, once there are enough."""
+        """The lines the PING_EXPERT_NOTIFY command of a test has written, once there are enough."""
         for _ in range(100):
             try:
                 with open(path) as f:
@@ -865,13 +1018,13 @@ class PingClaudeTest(unittest.TestCase):
             if len(lines) >= count:
                 return lines
             time.sleep(0.05)
-        self.fail("PING_CLAUDE_NOTIFY wrote %r" % lines)
+        self.fail("PING_EXPERT_NOTIFY wrote %r" % lines)
 
     def test_lost_network_is_reported_at_once_and_so_is_its_return(self):
         notes = os.path.join(self.tmp, "notes")
         client = self.subagent_client(
-            FAKE_OFFLINE="2", FAKE_SLEEP="2", PING_CLAUDE_OFFLINE_AFTER="0",
-            PING_CLAUDE_NOTIFY='echo "$PING_CLAUDE_EVENT: $PING_CLAUDE_MESSAGE" >> "%s"' % notes)
+            FAKE_OFFLINE="2", FAKE_SLEEP="2", PING_EXPERT_OFFLINE_AFTER="0",
+            PING_EXPERT_NOTIFY='echo "$PING_EXPERT_EVENT: $PING_EXPERT_MESSAGE" >> "%s"' % notes)
         text, failed = client.tool("run_subagent", task="t", workdir=self.workdir, wait_seconds=30)
         self.assertFalse(failed)  # it did not sit out the 30 s: the subagent is still offline
         self.assertRegex(text, r"^The subagent has lost its network connection \(ticket \w+, \d+ s so far\)\.")
@@ -891,17 +1044,17 @@ class PingClaudeTest(unittest.TestCase):
     def test_a_short_drop_of_the_network_is_not_reported(self):
         notes = os.path.join(self.tmp, "notes")
         client = self.subagent_client(
-            FAKE_OFFLINE="0.5", PING_CLAUDE_NOTIFY='echo "$PING_CLAUDE_EVENT" >> "%s"' % notes)
+            FAKE_OFFLINE="0.5", PING_EXPERT_NOTIFY='echo "$PING_EXPERT_EVENT" >> "%s"' % notes)
         text, failed = client.tool("run_subagent", task="t", workdir=self.workdir, wait_seconds=30)
         self.assertFalse(failed, text)
         self.assertIn("FAKE REPORT on: t", text)  # the first answer is the report, not an alarm
         self.assertFalse(os.path.exists(notes))
-        run = self.cli("serve", PING_CLAUDE_OFFLINE_AFTER="soon")
+        run = self.cli("serve", PING_EXPERT_OFFLINE_AFTER="soon")
         self.assertEqual(run.returncode, 1)
-        self.assertIn("PING_CLAUDE_OFFLINE_AFTER", run.stderr)
+        self.assertIn("PING_EXPERT_OFFLINE_AFTER", run.stderr)
 
     def test_long_drop_shows_in_every_reply_until_the_subagent_is_stopped(self):
-        client = self.subagent_client(FAKE_OFFLINE="30", PING_CLAUDE_OFFLINE_AFTER="0", PING_CLAUDE_TIMEOUT="3")
+        client = self.subagent_client(FAKE_OFFLINE="30", PING_EXPERT_OFFLINE_AFTER="0", PING_EXPERT_TIMEOUT="3")
         text, _ = client.tool("run_subagent", task="t", workdir=self.workdir, wait_seconds=30)
         self.assertIn("has lost its network connection", text)
         text, failed = client.tool("subagent_reply", wait_seconds=1)  # no news this time: the plain reply
@@ -911,7 +1064,7 @@ class PingClaudeTest(unittest.TestCase):
         self.assertNotIn("Tell the user now", text)
         text, failed = client.tool("subagent_reply", wait_seconds=30)
         self.assertTrue(failed)
-        self.assertRegex(text, r"PING_CLAUDE_TIMEOUT and was stopped\. It had lost its network connection and was "
+        self.assertRegex(text, r"PING_EXPERT_TIMEOUT and was stopped\. It had lost its network connection and was "
                                r"waiting to reconnect\. What it changed so far is in the checkout\. To continue "
                                r"it, pass session [0-9a-f-]{36}\.$")
 
@@ -919,7 +1072,7 @@ class PingClaudeTest(unittest.TestCase):
         notes = os.path.join(self.tmp, "notes")
         gone = "stream disconnected before completion: Connection failed: error sending request"
         text, failed = self.subagent_client(
-            FAKE_FAIL=gone, PING_CLAUDE_NOTIFY='echo "$PING_CLAUDE_EVENT: $PING_CLAUDE_MESSAGE" >> "%s"' % notes,
+            FAKE_FAIL=gone, PING_EXPERT_NOTIFY='echo "$PING_EXPERT_EVENT: $PING_EXPERT_MESSAGE" >> "%s"' % notes,
         ).tool("run_subagent", task="t", workdir=self.workdir)
         self.assertTrue(failed)
         self.assertRegex(text, r"^The subagent could not finish: %s This looks like a lost network connection\. "
@@ -939,7 +1092,7 @@ class PingClaudeTest(unittest.TestCase):
         notes, planted = os.path.join(self.tmp, "notes"), os.path.join(self.tmp, "planted")
         self.subagent_client(
             FAKE_FAIL='oops"; touch "%s"; echo "$(touch %s)`touch %s`' % (planted, planted, planted),
-            PING_CLAUDE_NOTIFY='echo "$PING_CLAUDE_MESSAGE" >> "%s"' % notes,
+            PING_EXPERT_NOTIFY='echo "$PING_EXPERT_MESSAGE" >> "%s"' % notes,
         ).tool("run_subagent", task="t", workdir=self.workdir)
         self.assertIn("touch", self.notes(notes, 1)[0])  # the text arrived as text
         self.assertFalse(os.path.exists(planted))  # and was not run
@@ -954,15 +1107,15 @@ class PingClaudeTest(unittest.TestCase):
             with open(os.path.join(self.workdir, name), "w") as f:
                 f.write(text)
 
-        self.client().tool("ask_claude", question="not a repository")
+        self.client().tool("ask_expert", question="not a repository")
         git("init", "-q")
         write("retry.py", "attempts = 3\n")
         git("add", ".")
         git("commit", "-q", "-m", "init")
-        self.client().tool("ask_claude", question="clean")
+        self.client().tool("ask_expert", question="clean")
         write("retry.py", "attempts = 5\n")
         write("new.py", "")
-        self.client().tool("ask_claude", question="dirty", workdir=self.workdir)
+        self.client().tool("ask_expert", question="dirty", workdir=self.workdir)
         plain, clean, dirty = self.calls()
         for call in (plain, clean):
             self.assertNotIn("Uncommitted changes", call["prompt"])
@@ -976,7 +1129,7 @@ class PingClaudeTest(unittest.TestCase):
                            cwd=cwd, check=True, capture_output=True)
 
         def scope(path):
-            env = {key: value for key, value in self.env.items() if key != "PING_CLAUDE_SCOPE"}
+            env = {key: value for key, value in self.env.items() if key != "PING_EXPERT_SCOPE"}
             run = subprocess.run([sys.executable, SCRIPT, "status", "--workdir", path],
                                  env=env, capture_output=True, text=True, check=True)
             return re.search(r"scope:\s+(\S+)", run.stdout).group(1)

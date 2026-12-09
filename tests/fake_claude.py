@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """A stand-in for the Claude Code CLI, so the tests need no network and no account.
 
-It understands the flags ping-claude passes, records every call in $FAKE_LOG,
+It understands the flags ping-expert passes, records every call in $FAKE_LOG,
 sleeps $FAKE_SLEEP seconds, and remembers sessions in $FAKE_SESSIONS the way
 the real CLI does: --resume fails for a session that --session-id never created,
 --resume with --fork-session copies a session under the new --session-id,
