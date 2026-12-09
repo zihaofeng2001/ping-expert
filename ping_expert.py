@@ -606,10 +606,12 @@ def other_branches(home, thread, since, new):
                 except ValueError:
                     continue
                 if isinstance(ping, dict) and ping.get("branch") and "answer" in ping \
-                        and ping.get("thread") != thread and isinstance(ping.get("ts"), (int, float)) \
-                        and ping["ts"] + (ping.get("seconds") or 0) > since:  # answered after that
-                    name = str(ping.get("thread"))
-                    asked[name] = (asked.get(name, (0,))[0] + 1, ping["ts"], str(ping.get("question")))
+                        and ping.get("thread") != thread and isinstance(ping.get("ts"), (int, float)):
+                    finished = ping["ended"] if isinstance(ping.get("ended"), (int, float)) else (
+                        ping["ts"] + (ping.get("seconds") or 0))
+                    if finished > since:  # answered after that
+                        name = str(ping.get("thread"))
+                        asked[name] = (asked.get(name, (0,))[0] + 1, ping["ts"], str(ping.get("question")))
     except OSError:
         pass
     lines = []
@@ -1058,7 +1060,9 @@ def consult(question, workdir, thread, context="", paths=(), model=None, effort=
             record["error"] = "interrupted"
             raise
         finally:
-            record["seconds"] = round(time.time() - started, 1)
+            ended = time.time()
+            record["ended"] = ended
+            record["seconds"] = round(ended - started, 1)
             append(os.path.join(home, "log.jsonl"), json.dumps(record) + "\n")
 
 

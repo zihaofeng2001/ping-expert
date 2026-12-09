@@ -482,6 +482,14 @@ class PingExpertTest(unittest.TestCase):
         self.assertIn("Question:\nIs the token type\nright?\n", exchange)
         self.assertIn("Worker's context (unverified):\nI think so\n", exchange)
         self.assertIn("Answer of claude-fable-5-2:\nFAKE ANSWER to: Is the token type\n", exchange)
+        # Exact completion time prevents rounded seconds (e.g. 0.06s -> 0.1s) from placing a finished
+        # branch ping after the shared advisor ping that already read it.
+        now, quick = time.time(), os.path.join(self.tmp, "quick-branch")
+        os.mkdir(quick)
+        with open(os.path.join(quick, "log.jsonl"), "w") as f:
+            f.write(json.dumps({"ts": now - 0.1, "ended": now - 0.04, "seconds": 0.1, "branch": True,
+                                "thread": "quick", "question": "fast?", "answer": "yes"}) + "\n")
+        self.assertEqual(ping_expert.other_branches(quick, "lexer", now - 0.02, False), [])
         self.assertEqual(self.cli("reset").returncode, 0)
         self.assertEqual(os.listdir(kept), [])
 
@@ -757,10 +765,11 @@ class PingExpertTest(unittest.TestCase):
 
         with open(os.path.join(self.env["PING_EXPERT_HOME"], "test", "log.jsonl")) as f:
             logged = [json.loads(line) for line in f]
-        self.assertEqual(logged[0]["caller_model"], "Gemini 4 Carbon (Low)")
-        self.assertEqual(logged[0]["second_skipped"], "same_family")
-        self.assertEqual(logged[1]["caller_model"], "Gemini 4 Neon (XHigh)")
-        self.assertNotIn("second_skipped", logged[1])
+        primary = [entry for entry in logged if not entry.get("second")]
+        self.assertEqual(primary[0]["caller_model"], "Gemini 4 Carbon (Low)")
+        self.assertEqual(primary[0]["second_skipped"], "same_family")
+        self.assertEqual(primary[1]["caller_model"], "Gemini 4 Neon (XHigh)")
+        self.assertNotIn("second_skipped", primary[1])
 
     def test_second_advisor_can_be_skipped_explicitly(self):
         client = self.client(PING_EXPERT_SECOND="gemini-4-carbon-high")
