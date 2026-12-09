@@ -98,6 +98,11 @@ To try it without installing anything, straight from GitHub:
 uvx --from git+https://github.com/zihaofeng2001/ping-expert ping-expert --version
 ```
 
+Prebuilt packages (`.whl`, `.tar.gz`), the single-file `ping_expert.py` script, and
+`SHA256SUMS.txt` are also attached to each
+[GitHub Release](https://github.com/zihaofeng2001/ping-expert/releases). To pin a
+version with `uv` or `pipx`, append `@v0.6.0` (or another tag) to the repository URL.
+
 ## Update
 
 > [!IMPORTANT]
