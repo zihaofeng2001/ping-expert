@@ -5,8 +5,9 @@ the user's machine. Do them in order. Change nothing that a step does not name. 
 install or sign in to the Claude Code CLI or the Codex CLI yourself: if one is missing,
 say so and go on as the step tells you.
 
-*(Using Pi instead of Antigravity? Install this repository directly as a Pi package; see
-[README.md](README.md#connect-your-worker-agent).)*
+*(Using Pi instead of Antigravity? See [SETUP_PI.md](SETUP_PI.md) for the agent-runnable
+Pi guide, or [README.md](README.md#connect-your-worker-agent) to install the Pi package
+directly.)*
 
 Steps 3 to 5 change files under `~/.gemini`, which the Antigravity sandbox protects. Ask
 the user for permission to run those steps outside the sandbox. If a step fails or the

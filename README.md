@@ -69,7 +69,37 @@ The steps are in [SETUP.md](SETUP.md) and the rules in
 [GEMINI.sample.md](GEMINI.sample.md); read them first if you want to know what the agent
 will do. `agy` asks you to approve the steps that change its own configuration under
 `~/.gemini`; in a headless run (`agy -p`) nobody can approve them, so use an interactive
-session. Start a new `agy` session afterwards. The sections below do the same by hand.
+session. Start a new `agy` session afterwards. The [Install](#install) and
+[Connect your worker agent](#connect-your-worker-agent) sections below do the same by
+hand.
+
+## Quick setup with Pi
+
+If you only want `ping-expert` in Pi, one command is enough (see
+[Pi](#connect-your-worker-agent) below):
+
+```bash
+pi install git:github.com/zihaofeng2001/ping-expert
+```
+
+If you want a fresh Pi machine set up with `ping-expert` **plus** the optional companion
+stack — third-party Claude OAuth (`@gotgenes/pi-anthropic-auth`), `@dietrichgebert/ponytail`
+scoped exclusively to Astra workers (filtered out of main sessions and Claude subagents),
+and unsandboxed Pi-local `subagent` workers (`codex`, `fable`, and opt-in `mythos`, with
+`PING_EXPERT_SUBAGENTS` kept off to avoid tool conflicts) — paste this into `pi`:
+
+```text
+Set up ping-expert and the full Pi companion stack on this machine. Run
+curl -fsSL https://raw.githubusercontent.com/zihaofeng2001/ping-expert/main/SETUP_PI.md
+and follow the steps it prints, in order (Part A, Part B, and Part C). When you are done,
+tell me what you installed, which files you changed, and any `pi auth login` commands I
+still need to run.
+```
+
+Add *"Include the second advisor (`gemini-4-carbon-high`)"* or *"Include Claude Mythos
+(`claude-mythos-5-2`)"* to that prompt if you want those opt-in pieces too. Read
+[SETUP_PI.md](SETUP_PI.md) and [`docs/pi-setup/`](docs/pi-setup/) first if you want to
+review what the agent will install and change. Start a new `pi` session afterwards.
 
 ## Install
 
@@ -255,6 +285,11 @@ Shell commands read `PING_EXPERT_*` from your shell environment rather than
 them there. To uninstall the Pi package later, run
 `pi remove git:github.com/zihaofeng2001/ping-expert` (then `/reload` or start a new Pi
 session; your advisor sessions and logs under `~/.local/state/ping-expert` are kept).
+
+For a full from-scratch Pi setup (including optional Claude OAuth, Ponytail scoped only
+to Astra subagents, and Pi-local `codex`/`fable`/`mythos` subagents — which leave
+`PING_EXPERT_SUBAGENTS` off so Pi's `subagent` tool does not conflict with
+`ping-expert`'s built-in subagent rules), see [SETUP_PI.md](SETUP_PI.md).
 
 **Claude Code** (for example Sonnet workers that ping a Fable advisor)
 

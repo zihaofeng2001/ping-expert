@@ -1,0 +1,43 @@
+--- a/index.ts
++++ b/index.ts
+@@ -33,7 +33,8 @@
+ } from "@earendil-works/pi-coding-agent";
+ import { Container, Markdown, Spacer, Text } from "@earendil-works/pi-tui";
+ import { Type } from "typebox";
+-import { type AgentConfig, type AgentScope, discoverAgents } from "./agents.ts";
++import { type AgentConfig, type AgentScope, discoverAgents, formatAgentList } from "./agents.ts";
++import { registerSubagentPromptSection, resolveChildExtensions } from "./subagent-companion.ts";
+ 
+ const MAX_PARALLEL_TASKS = 8;
+ const MAX_CONCURRENCY = 4;
+@@ -386,9 +387,12 @@
+ 		);
+ 	}
+ 
+-	const args: string[] = ["--mode", "json", "-p", "--no-session"];
++	// Disable extensions, skills, and MCP servers in child processes to prevent recursion, MCP startup overhead, skill leakage, and duplicate hooks.
++	const args: string[] = ["--mode", "json", "-p", "--no-session", "--no-extensions", "--no-skills", "--no-mcp"];
+ 	const inheritsDispatchConfig = !agent.model;
+ 	const model = agent.model ?? dispatchDefaults.model;
++	const childExtensions = resolveChildExtensions(model);
++	args.push(...childExtensions.args);
+ 	if (model) args.push("--model", model);
+ 	if (inheritsDispatchConfig && dispatchDefaults.thinkingLevel) {
+ 		args.push("--thinking", dispatchDefaults.thinkingLevel);
+@@ -499,6 +503,7 @@
+ 					cwd: effectiveCwd,
+ 					shell: false,
+ 					stdio: ["ignore", "pipe", "pipe"],
++					...(childExtensions.env ? { env: childExtensions.env } : {}),
+ 				});
+ 			} catch (error) {
+ 				finish({
+@@ -607,6 +612,8 @@
+ });
+ 
+ export default function (pi: ExtensionAPI) {
++	registerSubagentPromptSection(pi, discoverAgents, formatAgentList);
++
+ 	// Tool execute results cannot set runtime error state directly, so patch it through the result hook.
+ 	pi.on("tool_result", (event) => {
+ 		if (event.toolName !== "subagent") return;

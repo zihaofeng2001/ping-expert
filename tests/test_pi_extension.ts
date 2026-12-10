@@ -3,6 +3,7 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { describe, it } from "node:test";
+import { fileURLToPath } from "node:url";
 import pingExpertExtension, {
 	ASK_TOOL,
 	DEFAULT_WAIT_SECONDS,
@@ -16,6 +17,13 @@ import pingExpertExtension, {
 	patchToolInput,
 	resolveConfig,
 } from "../pi/extension.ts";
+import {
+	isAnthropicModel,
+	isAstraModel,
+	registerSubagentPromptSection,
+	resolveChildExtensions,
+	resolvePackageExtensionEntries,
+} from "../docs/pi-setup/subagent-companion.ts";
 
 function makeTempDir(): string {
 	return fs.mkdtempSync(path.join(os.tmpdir(), "ping-expert-pi-test-"));
@@ -262,6 +270,118 @@ describe("buildPromptSection & extension lifecycle", () => {
 				if (value !== undefined) process.env[key] = value;
 			}
 			fs.rmSync(dir, { recursive: true, force: true });
+		}
+	});
+});
+
+describe("docs/pi-setup companion helpers & assets", () => {
+	it("matches Anthropic and Astra model specs across provider prefixes and thinking suffixes", () => {
+		assert.equal(isAnthropicModel("anthropic/claude-fable-5-2:xhigh"), true);
+		assert.equal(isAnthropicModel("anthropic/claude-mythos-5-2:xhigh"), true);
+		assert.equal(isAnthropicModel("claude-sonnet-5-5"), true);
+		assert.equal(isAnthropicModel("openai-codex/gpt-6.2-astra:medium"), false);
+
+		assert.equal(isAstraModel("openai-codex/gpt-6.2-astra:medium"), true);
+		assert.equal(isAstraModel("gpt-6.2-astra:high"), true);
+		assert.equal(isAstraModel("openai-codex/gpt-6.2-sol:medium"), false);
+		assert.equal(isAstraModel("anthropic/claude-fable-5-2:xhigh"), false);
+	});
+
+	it("resolves explicit pi.extensions entry files and isolates ponytail to Astra subagents", () => {
+		const dir = makeTempDir();
+		try {
+			const anthPkg = path.join(dir, "npm", "node_modules", "@gotgenes", "pi-anthropic-auth");
+			const ponyPkg = path.join(dir, "npm", "node_modules", "@dietrichgebert", "ponytail");
+			fs.mkdirSync(path.join(anthPkg, "src"), { recursive: true });
+			fs.mkdirSync(path.join(ponyPkg, "pi-extension"), { recursive: true });
+			const anthEntry = path.join(anthPkg, "src", "index.ts");
+			const ponyEntry = path.join(ponyPkg, "pi-extension", "index.js");
+			fs.writeFileSync(anthEntry, "export default function() {}\n");
+			fs.writeFileSync(ponyEntry, "export default function() {}\n");
+			fs.writeFileSync(path.join(anthPkg, "package.json"), JSON.stringify({ pi: { extensions: ["./src/index.ts"] } }));
+			fs.writeFileSync(
+				path.join(ponyPkg, "package.json"),
+				JSON.stringify({ pi: { extensions: ["./pi-extension/index.js"], skills: ["./skills"] } }),
+			);
+
+			assert.deepEqual(resolvePackageExtensionEntries(ponyPkg), [ponyEntry]);
+
+			const astra = resolveChildExtensions("openai-codex/gpt-6.2-astra:medium", { agentDir: dir, processEnv: {} });
+			assert.deepEqual(astra.args, ["-e", ponyEntry]);
+			assert.equal(astra.env?.PONYTAIL_DEFAULT_MODE, "full");
+			assert.equal(astra.env?.PONYTAIL_QUIET_STARTUP, "1");
+			assert.equal(astra.env?.PONYTAIL_HIDE_STATUS, "1");
+
+			const fable = resolveChildExtensions("anthropic/claude-fable-5-2:xhigh", { agentDir: dir, processEnv: {} });
+			assert.deepEqual(fable.args, ["-e", anthEntry]);
+			assert.equal(fable.env, undefined);
+
+			const gemini = resolveChildExtensions("google-ai-ultra/gemini-4-neon", { agentDir: dir, processEnv: {} });
+			assert.deepEqual(gemini.args, []);
+			assert.equal(gemini.env, undefined);
+		} finally {
+			fs.rmSync(dir, { recursive: true, force: true });
+		}
+	});
+
+	it("guards <pi_subagents> injection on active tools and uses conditional combined-diff wording", () => {
+		let handler: ((event: any, ctx: { cwd: string }) => void) | undefined;
+		let activeTools = ["read", "bash", "subagent", ASK_TOOL];
+		const fakePi = {
+			on(event: "before_agent_start", fn: (event: any, ctx: { cwd: string }) => void) {
+				if (event === "before_agent_start") handler = fn;
+			},
+			getActiveTools: () => activeTools,
+		};
+		const discover = () => ({
+			agents: [{ name: "codex", source: "user" as const, description: "Astra worker" }],
+		});
+		const format = (agents: { name: string }[]) => ({
+			text: agents.map((a) => a.name).join(", "),
+			remaining: 0,
+		});
+
+		registerSubagentPromptSection(fakePi, discover, format);
+
+		// Connected ask_expert tool: conditional combined-diff guidance included
+		const sections: Record<string, string> = {};
+		handler?.({ systemPromptOptions: { sections } }, { cwd: "/repo" });
+		assert.match(sections.pi_subagents, /Available user agents: codex/);
+		assert.match(sections.pi_subagents, /When pinging the advisor about parallel subagent work/);
+
+		// Prompt 1 before MCP connects (ask_expert not yet active, but sections.ping_expert fallback present)
+		activeTools = ["read", "bash", "subagent"];
+		const prompt1Sections: Record<string, string> = { ping_expert: "Second opinions..." };
+		handler?.({ systemPromptOptions: { sections: prompt1Sections } }, { cwd: "/repo" });
+		assert.match(prompt1Sections.pi_subagents, /When pinging the advisor about parallel subagent work/);
+
+		// Without ping-expert active or fallback section: combined-diff line omitted
+		const noPingSections: Record<string, string> = {};
+		handler?.({ systemPromptOptions: { sections: noPingSections } }, { cwd: "/repo" });
+		assert.ok(noPingSections.pi_subagents);
+		assert.doesNotMatch(noPingSections.pi_subagents, /When pinging the advisor/);
+
+		// Without subagent tool active: section removed
+		activeTools = ["read", "bash"];
+		handler?.({ systemPromptOptions: { sections } }, { cwd: "/repo" });
+		assert.equal(sections.pi_subagents, undefined);
+	});
+
+	it("ships valid docs/pi-setup assets", () => {
+		const root = fileURLToPath(new URL("..", import.meta.url));
+		const mythos = JSON.parse(fs.readFileSync(path.join(root, "docs", "pi-setup", "models.mythos.json"), "utf8"));
+		assert.equal(mythos.id, "claude-mythos-5-2");
+		assert.equal(mythos.api, "anthropic-messages");
+		const patch = fs.readFileSync(path.join(root, "docs", "pi-setup", "subagent-1.9.0.patch"), "utf8");
+		assert.match(patch, /subagent-companion\.ts/);
+		assert.match(patch, /--no-skills/);
+		assert.match(patch, /--no-mcp/);
+		assert.doesNotMatch(patch, /getAgentDir\(\)/);
+		const verifyScript = fs.readFileSync(path.join(root, "docs", "pi-setup", "verify-pi-setup.mjs"), "utf8");
+		assert.match(verifyScript, /DefaultResourceLoader/);
+		for (const agent of ["codex.md", "fable.md", "mythos.md"]) {
+			const content = fs.readFileSync(path.join(root, "docs", "pi-setup", "agents", agent), "utf8");
+			assert.match(content, /managed-by: ping-expert SETUP_PI\.md/);
 		}
 	});
 });
