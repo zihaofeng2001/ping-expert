@@ -37,7 +37,7 @@ THREAD_LOCKS = {}  # stands in for flock where there is none
 RUNNING = set()  # Claude and Codex processes this process is waiting for
 STOPPING = threading.Event()
 
-__version__ = "0.6.0"
+__version__ = "0.7.0"
 
 READ_ONLY_TOOLS = ("Read", "Grep", "Glob", "WebSearch", "WebFetch")
 PROTOCOL_VERSIONS = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")
@@ -415,12 +415,19 @@ def second_model():
 
 def model_family(name):
     """Split a model id or display name into (vendors, versions, specific), without effort
-    qualifiers or date stamps, so 'Google Gemini 4.0 Carbon (Low)' matches 'gemini-4-carbon-high'."""
-    text = re.sub(r"\[[^\]]*\]", "", str(name or "")).lower()
+    qualifiers, date stamps, or routing prefixes, so 'Google Gemini 4.0 Carbon (Low)' and
+    'antigravity-acp/gemini-4-carbon' both match 'gemini-4-carbon-high'."""
+    text = re.sub(r"\[[^\]]*\]", "", str(name or "")).lower().strip("/")
+    prefix_vendors = frozenset()
+    if "/" in text:
+        prefix, text = text.rsplit("/", 1)
+        prefix_vendors = frozenset(MODEL_VENDORS[t] for t in re.findall(r"[a-z0-9]+", prefix)
+                                   if t in MODEL_VENDORS)
     tokens = [t for t in re.findall(r"[a-z0-9]+", text) if not (len(t) == 8 and t.isdigit())]
     while len(tokens) > 1 and tokens[-1] in EFFORT_SUFFIXES:
         tokens.pop()
-    vendors = frozenset(MODEL_VENDORS[t] for t in tokens if t in MODEL_VENDORS)
+    tail_vendors = frozenset(MODEL_VENDORS[t] for t in tokens if t in MODEL_VENDORS)
+    vendors = tail_vendors or prefix_vendors
     versions = [t for t in tokens if t.isdigit()]
     while len(versions) > 1 and versions[-1] == "0":
         versions.pop()

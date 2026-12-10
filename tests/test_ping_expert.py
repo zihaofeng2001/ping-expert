@@ -690,6 +690,10 @@ class PingExpertTest(unittest.TestCase):
             ("Gemini 4 Carbon (high effort)", "gemini-4-carbon-high"),
             ("Google Gemini 4 Carbon (High)", "gemini-4-carbon-high"),
             ("google/gemini-4-carbon-high", "gemini-4-carbon-high"),
+            ("antigravity-acp/gemini-4-carbon", "gemini-4-carbon-high"),
+            ("openrouter/google/gemini-4-carbon", "gemini-4-carbon-high"),
+            ("google/carbon", "gemini-4-carbon-high"),
+            ("openai-compat/claude-opus-5-5", "claude-opus-5-5-high"),
             ("Google Carbon", "gemini-4-carbon-high"),
             ("Gemini 4.0 Carbon (High)", "gemini-4-carbon-high"),
             ("gemini-4-carbon-medium", "gemini-4-carbon-high"),
@@ -708,6 +712,9 @@ class PingExpertTest(unittest.TestCase):
             self.assertTrue(ping_expert.same_model_family(caller, advisor), (caller, advisor))
         for caller, advisor in (
             ("Gemini 4 Neon (XHigh)", "gemini-4-carbon-high"),
+            ("antigravity-acp/gemini-4-neon", "gemini-4-carbon-high"),
+            ("claude/carbon", "gemini-4-carbon-high"),
+            ("/", "gemini-4-carbon-high"),
             ("Gemini 4 Hydrogen (High)", "gemini-4-carbon-high"),
             ("Gemini 3 Carbon", "gemini-4-carbon-high"),
             ("Gemini 4", "gemini-4-carbon-high"),
@@ -1157,6 +1164,18 @@ class PingExpertTest(unittest.TestCase):
         os.mkdir(plain)
         self.assertEqual(scope(self.workdir), scope(self.workdir))
         self.assertNotEqual(scope(self.workdir), scope(plain))
+
+    def test_pi_package_manifest_matches_version(self):
+        root = os.path.dirname(SCRIPT)
+        with open(os.path.join(root, "package.json"), encoding="utf-8") as f:
+            manifest = json.load(f)
+        self.assertEqual(manifest["version"], ping_expert.__version__)
+        # Pi's extension detects PING_EXPERT_PROACTIVE from the live tool description phrase.
+        self.assertIn("at these checkpoints", ping_expert.CHECKPOINTS)
+        extensions = manifest.get("pi", {}).get("extensions", [])
+        self.assertTrue(extensions)
+        for rel in extensions:
+            self.assertTrue(os.path.isfile(os.path.join(root, rel)), rel)
 
 
 if __name__ == "__main__":

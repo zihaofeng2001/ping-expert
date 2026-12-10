@@ -1,0 +1,24 @@
+{
+  "name": "ping-expert",
+  "version": "0.7.0",
+  "description": "Read-only expert advisors (Claude, plus an optional second advisor) and optional Codex subagents for Pi.",
+  "license": "MIT",
+  "type": "module",
+  "keywords": [
+    "pi-package"
+  ],
+  "files": [
+    "ping_expert.py",
+    "pi/",
+    "README.md",
+    "LICENSE"
+  ],
+  "pi": {
+    "extensions": [
+      "./pi/extension.ts"
+    ]
+  },
+  "peerDependencies": {
+    "@earendil-works/pi-coding-agent": "*"
+  }
+}

@@ -1,0 +1,313 @@
+import * as fs from "node:fs";
+import * as os from "node:os";
+import * as path from "node:path";
+import { fileURLToPath } from "node:url";
+import type { ExtensionAPI, McpStdioServerConfig } from "@earendil-works/pi-coding-agent";
+
+export const SERVER_NAME = "ping-expert";
+export const ASK_TOOL = "mcp__ping_expert__ask_expert";
+export const REPLY_TOOL = "mcp__ping_expert__expert_reply";
+export const SUBAGENT_TOOL = "mcp__ping_expert__run_subagent";
+export const SUBAGENT_REPLY_TOOL = "mcp__ping_expert__subagent_reply";
+
+export const DEFAULT_WAIT_SECONDS = 150;
+export const TIMEOUT_BUFFER_SECONDS = 30;
+export const WAIT_CLAMP_MARGIN_SECONDS = 15;
+export const MIN_TIMEOUT_SECONDS = 60;
+
+const PING_EXPERT_TOOLS = new Set([ASK_TOOL, REPLY_TOOL, SUBAGENT_TOOL, SUBAGENT_REPLY_TOOL]);
+const WORKDIR_TOOLS = new Set([ASK_TOOL, SUBAGENT_TOOL]);
+const ENV_KEY_RE = /^PING_EXPERT_[A-Z0-9_]+$/;
+const NON_NEGATIVE_INT_RE = /^\d+$/;
+
+export interface ResolvedConfig {
+	mcpConfig: McpStdioServerConfig;
+	waitSeconds: number;
+	timeoutSeconds: number;
+	proactive: boolean;
+	subagents: boolean;
+	warnings: string[];
+}
+
+export interface ToolPatchContext {
+	cwd: string;
+	modelId?: string;
+	modelProvider?: string;
+}
+
+function expandTilde(rawPath: string): string {
+	if (rawPath === "~") return os.homedir();
+	if (rawPath.startsWith("~/") || rawPath.startsWith("~\\")) {
+		return path.join(os.homedir(), rawPath.slice(2));
+	}
+	return rawPath;
+}
+
+export function resolveAgentDir(processEnv: NodeJS.ProcessEnv = process.env): string {
+	const configured = processEnv.PI_CODING_AGENT_DIR?.trim();
+	return configured ? path.resolve(expandTilde(configured)) : path.join(os.homedir(), ".pi", "agent");
+}
+
+export function isSwitchOn(value: string | undefined, defaultValue: boolean): boolean {
+	const normalized = value?.trim().toLowerCase();
+	if (!normalized) return defaultValue;
+	if (normalized === "on" || normalized === "1" || normalized === "true" || normalized === "yes") return true;
+	if (normalized === "off" || normalized === "0" || normalized === "false" || normalized === "no") return false;
+	return defaultValue;
+}
+
+export function loadConfigFile(configPath: string): { env: Record<string, string>; warnings: string[] } {
+	const env: Record<string, string> = {};
+	const warnings: string[] = [];
+	let raw: string;
+	try {
+		raw = fs.readFileSync(configPath, "utf8");
+	} catch (error) {
+		if ((error as NodeJS.ErrnoException).code === "ENOENT") {
+			return { env, warnings };
+		}
+		warnings.push(`ping-expert: could not read ${configPath}: ${error instanceof Error ? error.message : String(error)}`);
+		return { env, warnings };
+	}
+
+	let parsed: unknown;
+	try {
+		parsed = JSON.parse(raw);
+	} catch (error) {
+		warnings.push(`ping-expert: invalid JSON in ${configPath}, using defaults (${error instanceof Error ? error.message : String(error)})`);
+		return { env, warnings };
+	}
+
+	if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
+		warnings.push(`ping-expert: ${configPath} must be a JSON object of PING_EXPERT_* settings; using defaults.`);
+		return { env, warnings };
+	}
+
+	for (const [key, value] of Object.entries(parsed)) {
+		if (!ENV_KEY_RE.test(key)) continue;
+		if (value === null || value === undefined) continue;
+		if (typeof value === "string") {
+			const trimmed = value.trim();
+			if (trimmed) env[key] = trimmed;
+		} else if (typeof value === "number" && Number.isFinite(value)) {
+			env[key] = String(value);
+		} else if (typeof value === "boolean") {
+			env[key] = value ? "on" : "off";
+		} else {
+			warnings.push(`ping-expert: ignored non-scalar value for ${key} in ${configPath}.`);
+		}
+	}
+	return { env, warnings };
+}
+
+export function resolveConfig(options?: {
+	agentDir?: string;
+	processEnv?: NodeJS.ProcessEnv;
+	scriptPath?: string;
+}): ResolvedConfig {
+	const processEnv = options?.processEnv ?? process.env;
+	const agentDir = options?.agentDir ?? resolveAgentDir(processEnv);
+	const scriptPath = options?.scriptPath ?? fileURLToPath(new URL("../ping_expert.py", import.meta.url));
+	const configPath = path.join(agentDir, "ping-expert.json");
+	const fromFile = loadConfigFile(configPath);
+	const warnings = [...fromFile.warnings];
+
+	// User-level config only: never read project files so an untrusted repo cannot set *_BIN or NOTIFY.
+	const env: Record<string, string> = {
+		PING_EXPERT_WAIT: String(DEFAULT_WAIT_SECONDS),
+		...fromFile.env,
+	};
+	for (const [key, value] of Object.entries(processEnv)) {
+		if (ENV_KEY_RE.test(key) && typeof value === "string" && value.trim()) {
+			env[key] = value.trim();
+		}
+	}
+
+	const rawWait = env.PING_EXPERT_WAIT;
+	let waitSeconds = DEFAULT_WAIT_SECONDS;
+	if (NON_NEGATIVE_INT_RE.test(rawWait)) {
+		const parsedWait = Number.parseInt(rawWait, 10);
+		if (Number.isSafeInteger(parsedWait) && parsedWait <= 86400) {
+			waitSeconds = parsedWait;
+		} else {
+			warnings.push(`ping-expert: invalid PING_EXPERT_WAIT (${JSON.stringify(rawWait)}); using ${DEFAULT_WAIT_SECONDS}s.`);
+			env.PING_EXPERT_WAIT = String(DEFAULT_WAIT_SECONDS);
+		}
+	} else {
+		warnings.push(`ping-expert: invalid PING_EXPERT_WAIT (${JSON.stringify(rawWait)}); using ${DEFAULT_WAIT_SECONDS}s.`);
+		env.PING_EXPERT_WAIT = String(DEFAULT_WAIT_SECONDS);
+	}
+
+	const timeoutSeconds = Math.max(MIN_TIMEOUT_SECONDS, waitSeconds + TIMEOUT_BUFFER_SECONDS);
+	const mcpConfig: McpStdioServerConfig = {
+		command: "python3",
+		args: [scriptPath],
+		env,
+		exposure: "direct",
+		timeout: timeoutSeconds,
+		description: "Read-only expert advisors (Claude, plus an optional second advisor) and optional Codex subagents.",
+	};
+
+	return {
+		mcpConfig,
+		waitSeconds,
+		timeoutSeconds,
+		proactive: isSwitchOn(env.PING_EXPERT_PROACTIVE, true),
+		subagents: isSwitchOn(env.PING_EXPERT_SUBAGENTS, false),
+		warnings,
+	};
+}
+
+export function buildPromptSection(options: { proactive: boolean; subagents: boolean }): string {
+	const lines = [
+		"Second opinions and subagents (ping-expert):",
+		`- When the user asks you to ping an expert (or ping Claude), or wants a second opinion, call \`${ASK_TOOL}\`. Send the question, your own position, the files the advisor should read, and your workdir. Put test output and error messages in \`context\`.`,
+	];
+
+	if (options.proactive) {
+		lines.push(
+			"- Also ping the advisor on your own, without waiting to be asked, at these checkpoints of a longer task:",
+			"  - Plan: before you commit to a plan or design that spans several files or is hard to change later.",
+			"  - Doubt: when you are choosing between approaches and the evidence does not settle it, when a second attempt at the same failure has not fixed it, or when you are about to rely on something about the code that you could not verify.",
+			"  - Risk: before a step that is hard to undo or costly to get wrong: deleting or migrating data, changing a public interface or schema, security, permissions, concurrency, money, or anything that deploys.",
+			"  - Done: before you tell the user a task is done which took many steps or changed several files.",
+			"- Do not ping for small, mechanical, or easily reverted changes. Put all open questions into one ping, because each ping takes a minute or more. Do not stop to ask the user first: ping, decide, and go on.",
+			"- When you pinged on your own, say so in your report: what you asked, what the advisor raised, and what you did about it.",
+		);
+	}
+
+	lines.push(
+		"- The advisor's answer is advice, and you may overrule it. Never paste or quote it to the user. Say in your own words what you asked, where you agree or disagree and why, and what you decided. If you overrule it, name each specific risk it raised and say why it does not hold.",
+		"- An answer may carry opinions from more than one advisor (for example Claude and a second advisor). Treat each the same way, and where they disagree, say which one you follow and why.",
+		`- Leave \`caller_model\` unset; Pi fills it automatically from your active model so a same-family second advisor is skipped. Pass \`caller_model: ""\` only if the primary advisor failed and you explicitly want to ask a same-family second advisor anyway. Pass \`skip_second: true\` only when the user asks to skip the second advisor.`,
+		`- If \`${ASK_TOOL}\` returns a ticket, call \`${REPLY_TOOL}\` to keep waiting.`,
+	);
+
+	if (options.subagents) {
+		lines.push(
+			`- For coding work that splits into independent parts, call \`${SUBAGENT_TOOL}\` once per part and stay the orchestrator (and \`${SUBAGENT_REPLY_TOOL}\` to collect tickets). Use no other kind of subagent for this unless the user asks for it.`,
+			"- Give each subagent a complete task and its own files. If subagents build or run tests, give each its own git worktree.",
+			"- A subagent's report is a claim, not a result. Look at the diff and run the tests yourself before telling the user the work is done.",
+		);
+		if (options.proactive) {
+			lines.push(
+				`- When all subagents of this task have reported and you have checked their work, call \`${ASK_TOOL}\` once on the combined result before telling the user it is done, unless the change is small.`,
+			);
+		}
+	}
+
+	return lines.join("\n");
+}
+
+export function formatCallerModel(modelId?: string, modelProvider?: string): string | undefined {
+	const id = modelId?.trim();
+	if (!id) return undefined;
+	const provider = modelProvider?.trim();
+	return provider && !id.includes("/") ? `${provider}/${id}` : id;
+}
+
+export function patchToolInput(
+	toolName: string,
+	input: Record<string, unknown> | undefined,
+	ctx: ToolPatchContext,
+	maxWaitSeconds: number,
+): void {
+	if (!PING_EXPERT_TOOLS.has(toolName) || !input || typeof input !== "object") return;
+
+	if (toolName === ASK_TOOL && input.caller_model !== "") {
+		const callerModel = formatCallerModel(ctx.modelId, ctx.modelProvider);
+		if (callerModel) input.caller_model = callerModel;
+	}
+
+	if (WORKDIR_TOOLS.has(toolName)) {
+		const rawWorkdir = typeof input.workdir === "string" ? input.workdir.trim() : "";
+		if (!rawWorkdir) {
+			input.workdir = ctx.cwd;
+		} else {
+			const expanded = expandTilde(rawWorkdir);
+			input.workdir = path.isAbsolute(expanded) ? expanded : path.resolve(ctx.cwd, expanded);
+		}
+	}
+
+	if (typeof input.wait_seconds === "number" && Number.isFinite(input.wait_seconds) && input.wait_seconds > maxWaitSeconds) {
+		input.wait_seconds = maxWaitSeconds;
+	}
+}
+
+export default function pingExpertExtension(pi: ExtensionAPI) {
+	if (typeof pi.registerMcpServer !== "function") {
+		pi.on("session_start", (_event, ctx) => {
+			if (ctx.hasUI) {
+				ctx.ui.notify("ping-expert requires a newer Pi version with built-in MCP support.", "warning");
+			}
+		});
+		return;
+	}
+
+	const resolved = resolveConfig();
+	let registered = false;
+	const startupWarnings = [...resolved.warnings];
+
+	try {
+		pi.registerMcpServer(SERVER_NAME, resolved.mcpConfig);
+		registered = true;
+	} catch (error) {
+		startupWarnings.push(
+			`ping-expert: could not register MCP server (${error instanceof Error ? error.message : String(error)}).`,
+		);
+	}
+
+	// shortcut: extension before_agent_start runs before builtin:mcp's waitForDirectServers(), so on
+	// the first prompt before connect completes we fall back to our config (an mcp.json enabled:false
+	// override clears on the second prompt). Upgrade if Pi adds a post-MCP-ready prompt hook.
+	let firstPrompt = true;
+
+	pi.on("session_start", (_event, ctx) => {
+		firstPrompt = true;
+		if (ctx.hasUI) {
+			for (const warning of startupWarnings) {
+				ctx.ui.notify(warning, "warning");
+			}
+		}
+	});
+
+	pi.on("before_agent_start", (event) => {
+		const sections = event.systemPromptOptions?.sections;
+		if (!sections) return;
+
+		const tools = pi.getAllTools();
+		const askTool = tools.find((tool) => tool.name === ASK_TOOL);
+		const subagentTool = tools.find((tool) => tool.name === SUBAGENT_TOOL);
+		const allowPreConnectFallback = firstPrompt;
+		firstPrompt = false;
+
+		let active = false;
+		let proactive = resolved.proactive;
+		let subagents = resolved.subagents;
+
+		if (askTool) {
+			active = (askTool.exposure ?? "direct") === "direct";
+			subagents = Boolean(subagentTool && (subagentTool.exposure ?? "direct") === "direct");
+			proactive = typeof askTool.description === "string"
+				? askTool.description.includes("at these checkpoints")
+				: resolved.proactive;
+		} else if (allowPreConnectFallback && registered && pi.getCommands().some((cmd) => cmd.name === "mcp")) {
+			active = true;
+		}
+
+		if (active) {
+			sections.ping_expert = buildPromptSection({ proactive, subagents });
+		} else {
+			delete sections.ping_expert;
+		}
+	});
+
+	pi.on("tool_call", (event, ctx) => {
+		patchToolInput(
+			event.toolName,
+			event.input as Record<string, unknown>,
+			{ cwd: ctx.cwd, modelId: ctx.model?.id, modelProvider: ctx.model?.provider },
+			Math.max(0, resolved.timeoutSeconds - WAIT_CLAMP_MARGIN_SECONDS),
+		);
+	});
+}

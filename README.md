@@ -127,6 +127,8 @@ pipx install --force git+https://github.com/zihaofeng2001/ping-expert
 
 Installed as a single file: run the `curl` command from [Install](#install) again.
 
+Installed as a Pi package: run `pi update --extensions` (and `/reload` or start a new Pi session).
+
 Check the result with `ping-expert --version`. For updates within `ping-expert`, your
 advisor sessions and logs are kept.
 
@@ -191,6 +193,45 @@ nobody can answer the prompt there.
 { "permissions": { "allow": ["mcp(ping-expert/ask_expert)", "mcp(ping-expert/expert_reply)"] } }
 ```
 
+**Pi**
+
+Install this repository directly as a Pi package (no separate `uv` or `pipx` install
+needed; Pi runs the bundled `ping_expert.py` with `python3`):
+
+```bash
+pi install git:github.com/zihaofeng2001/ping-expert
+```
+
+The Pi extension registers `ping-expert` with `exposure: "direct"`, sets `PING_EXPERT_WAIT=150`
+and Pi's MCP request `timeout` to `wait + 30` (overriding Pi's 60 s default), injects the
+checkpoint and rewrite rules into the system prompt, clamps oversized `wait_seconds` calls,
+resolves relative `workdir` values, and fills `caller_model` automatically from Pi's active
+model (so same-family second-advisor skipping works without relying on the model to know its
+own name; pass `caller_model: ""` to opt out).
+
+To configure `PING_EXPERT_*` settings persistently for Pi, create
+`~/.pi/agent/ping-expert.json` (user-level only; shell environment variables override it):
+
+```json
+{
+  "PING_EXPERT_SECOND": "gemini-4-carbon-high",
+  "PING_EXPERT_SUBAGENTS": "on",
+  "PING_EXPERT_WAIT": 150
+}
+```
+
+If you override `ping-expert` in `~/.pi/agent/mcp.json` instead, Pi replaces the
+extension's registration (so settings in `ping-expert.json` no longer reach the server):
+include `"exposure": "direct"`, a `"timeout"` of at least `180` (and larger than
+`PING_EXPERT_WAIT`, since Pi defaults to `codemode` and 60 s), and any `env` entries
+directly in `mcp.json`.
+
+For `status` or `reset` when `ping-expert` is only installed as a Pi package, run
+`python3 ~/.pi/agent/git/github.com/zihaofeng2001/ping-expert/ping_expert.py status`.
+Shell commands read `PING_EXPERT_*` from your shell environment rather than
+`ping-expert.json`, so export `PING_EXPERT_HOME` or `PING_EXPERT_SCOPE` if you customized
+them there.
+
 **Claude Code** (for example Sonnet workers that ping a Fable advisor)
 
 ```bash
@@ -226,6 +267,7 @@ Code.
 | Client | Result |
 |---|---|
 | Antigravity CLI with Gemini 4 Neon | Full workflow with a real Claude Fable advisor. Also waited 130 s on one tool call without a timeout. |
+| Pi 1.9.0 with Pi package extension | Loaded with `pi -e .` against fake advisor CLIs: waited 62 s (> Pi's 60 s default MCP timeout) and returned both opinions, auto-injected `caller_model` and skipped the same-family second advisor under `gemini-4-carbon`, and honored an `mcp.json` `enabled: false` override. |
 | Claude Code 2.1.332 | Tool call works. |
 | Pings without asking, Antigravity CLI with Gemini 4 Neon | One run: given a task that deletes files, with no mention of Claude, Neon pinged before it edited anything, changed its plan on the points Claude raised, and reported the exchange in its own words. |
 | Gemini CLI, Codex | Not tested yet. The commands above follow each CLI's `mcp add` help. |
@@ -327,9 +369,12 @@ then does this:
   effort qualifiers (`low`, `medium`, `high`, `xhigh`, `max`, `minimal`, `none`,
   `thinking`, `effort`) and skips the second advisor whenever `caller_model` is in the
   same model family — so `Gemini 4 Carbon (Low)` or `Google Gemini 4 Carbon (High)` skips
-  `gemini-4-carbon-high`, while `Gemini 4 Neon (XHigh)` still asks both. Because MCP does
+  `gemini-4-carbon-high`, while `Gemini 4 Neon (XHigh)` still asks both. Routing prefixes
+  such as `antigravity-acp/gemini-4-carbon` are stripped before matching. Because MCP does
   not report the client's active model to the server, this relies on the worker knowing
-  and passing `caller_model` (soft); if omitted, both advisors are asked.
+  and passing `caller_model` (soft) in most clients; in Pi, the `ping-expert` extension
+  fills `caller_model` automatically from the active model (pass `caller_model: ""` to opt
+  out). If omitted, both advisors are asked.
 - To skip the second advisor explicitly for one ping (for example when you ask the worker
   to ask only Claude), pass `skip_second: true` in `ask_expert` or `--no-second` in
   `ping-expert ask`.
@@ -619,6 +664,7 @@ If the stored session no longer exists, the next ping starts a new one.
 
 ```bash
 python3 -m unittest discover -s tests -v
+node --test tests/test_pi_extension.ts
 ```
 
 The tests run the real server process against fake Claude, Codex, and Antigravity CLIs,
