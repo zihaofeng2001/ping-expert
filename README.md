@@ -107,8 +107,9 @@ uvx --from git+https://github.com/zihaofeng2001/ping-expert ping-expert --versio
 Prebuilt packages (`.whl`, `.tar.gz`), the single-file `ping_expert.py` script, and
 `SHA256SUMS.txt` are also attached to each
 [GitHub Release](https://github.com/zihaofeng2001/ping-expert/releases). To pin a
-version with `uv`, `pipx`, or `pi install`, append `@v0.7.0` (or another tag) to the
-repository URL.
+version with `uv`, `pipx`, or `pi install`, append `@v0.7.0` (or another tag; `pi install`
+requires `v0.7.0` or later, since earlier tags predate `package.json`) to the repository
+URL.
 
 ## Update
 
@@ -240,10 +241,12 @@ environment variables override it):
 
 If you override `ping-expert` in `~/.pi/agent/mcp.json` instead, Pi replaces the
 extension's registration (so settings in `ping-expert.json` no longer reach the server):
-include `"exposure": "direct"`, a `"timeout"` of at least `180` (and larger than
-`PING_EXPERT_WAIT`, since Pi defaults to `codemode` and 60 s), and any `env` entries
-directly in `mcp.json`. If you disable `ping-expert` (`"enabled": false`) or switch it to
-`codemode` in `mcp.json`, the extension removes its system-prompt rules too.
+include `command` and `args` (pointing to `ping_expert.py`), `"exposure": "direct"`, a
+`"timeout"` of at least `180` (and larger than `PING_EXPERT_WAIT`, since Pi defaults to
+`codemode` and 60 s), and any `env` entries directly in `mcp.json`. If you disable
+`ping-expert` (`"enabled": false`) or switch it to `codemode` in `mcp.json`, the extension
+omits its system-prompt rules once Pi's tool list reflects the override (after the first
+prompt's pre-connect fallback, i.e., from the second prompt in a fresh session).
 
 For `status` or `reset` when `ping-expert` is only installed as a Pi package, run
 `python3 ~/.pi/agent/git/github.com/zihaofeng2001/ping-expert/ping_expert.py status`.
