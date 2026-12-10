@@ -32,7 +32,7 @@ that the worker hands tasks to. That part is optional and off by default.
 | Claude cannot write code | Hard. The advisor starts with `--tools "Read,Grep,Glob"`, so no edit or shell tool exists in its session. `ping-expert` refuses to start if you configure a tool that can write or execute. The session also runs with `--restricted`: your Claude Code settings, hooks, plugins and skills are not loaded, and the file tools cannot read outside the worker's checkout. |
 | One advisor for all workers | Hard. Every ping to a model resumes that model's one Claude Code session, and a file lock makes concurrent pings take turns. Worktrees of one repository share an advisor; different repositories get different advisors, and so do different directories outside git. An agent that names its thread asks on a [branch](#branches) of that session instead: a copy that answers at the same time as the others. |
 | A second advisor answers beside Claude, if you turn it on | Hard for what it can change. [The second advisor](#a-second-advisor) is a model of the Antigravity CLI. It starts with deny rules for writing files, running commands and calling MCP servers, and Antigravity refuses those tools whatever the model tries. |
-| The worker pings on its own at checkpoints | Soft. The checkpoints are in the server's MCP instructions, in the tool description and in the rules file. The worker model decides when one applies; nothing forces it. |
+| The worker pings on its own at checkpoints | Soft. The checkpoints are in the server's MCP instructions, in the tool description, and in the rules file (or, in Pi, the extension's system prompt). The worker model decides when one applies; nothing forces it. |
 | You never read the advisor's output | By design. The advisor has no interface. Its answers go to the worker and to a local log file. |
 | The advisors see the uncommitted work | Hard. `ping-expert` runs `git status` and `git diff HEAD` in the worker's checkout and attaches the result to every ping, so it does not depend on the worker. |
 | The worker may overrule the advisors and must rewrite their take; when it overrules, it must name the risk raised and say why it does not hold | Soft. This is an instruction in the server's MCP instructions, in the tool description and after every answer. The worker model follows it; nothing forces it. |
@@ -47,6 +47,8 @@ that the worker hands tasks to. That part is optional and off by default.
   signed in (`codex` on your `PATH`). 0.172.0 is the version tested.
 - For the second advisor only: the Antigravity CLI, installed and signed in (`agy` on
   your `PATH`). 1.5.22 is the version tested.
+- For the Pi package extension only: Pi with built-in MCP support (`pi` on your `PATH`;
+  1.9.0 is the version tested) and `python3` on your `PATH`.
 - macOS or Linux. Windows is untested; it has no `flock`, so only pings from the same
   agent session are serialized there.
 
@@ -71,7 +73,11 @@ session. Start a new `agy` session afterwards. The sections below do the same by
 
 ## Install
 
-Pick one of the three.
+Using Pi? You can install this repository directly as a Pi package instead of installing
+the CLI separately — see [Pi](#connect-your-worker-agent) below (`pi install
+git:github.com/zihaofeng2001/ping-expert`).
+
+Otherwise, pick one of the three.
 
 With `uv`:
 
@@ -101,7 +107,8 @@ uvx --from git+https://github.com/zihaofeng2001/ping-expert ping-expert --versio
 Prebuilt packages (`.whl`, `.tar.gz`), the single-file `ping_expert.py` script, and
 `SHA256SUMS.txt` are also attached to each
 [GitHub Release](https://github.com/zihaofeng2001/ping-expert/releases). To pin a
-version with `uv` or `pipx`, append `@v0.6.0` (or another tag) to the repository URL.
+version with `uv`, `pipx`, or `pi install`, append `@v0.7.0` (or another tag) to the
+repository URL.
 
 ## Update
 
@@ -127,18 +134,23 @@ pipx install --force git+https://github.com/zihaofeng2001/ping-expert
 
 Installed as a single file: run the `curl` command from [Install](#install) again.
 
-Installed as a Pi package: run `pi update --extensions` (and `/reload` or start a new Pi session).
+Installed as a Pi package: run `pi update --extensions` (or `pi update
+git:github.com/zihaofeng2001/ping-expert` for this package only), then `/reload` or start
+a new Pi session.
 
-Check the result with `ping-expert --version`. For updates within `ping-expert`, your
-advisor sessions and logs are kept.
+Check the result with `ping-expert --version` (or, for a Pi-only install, `python3
+~/.pi/agent/git/github.com/zihaofeng2001/ping-expert/ping_expert.py --version`). For
+updates within `ping-expert`, your advisor sessions and logs are kept.
 
-The command above updates the program only. The MCP registration, the allowed tools and
-the rules in your rules file stay as they were. When a release adds or renames a tool, a
-setting or rules, paste the [quick setup](#quick-setup-with-antigravity) prompt into `agy`
-again: it can be run any number of times. It replaces the rules between the `ping-expert`
-markers in `~/.gemini/GEMINI.md`, so keep rules of your own outside those markers. If you
-configured your client by hand, update your client's allowed-tool entries (for
-Antigravity, `permissions.allow` below) and any rules file of your own.
+For CLI installs (`uv`, `pipx`, or single file), the command above updates the program
+only; the MCP registration, the allowed tools and the rules in your rules file stay as
+they were. (For Pi, updating the package updates both `ping_expert.py` and the extension,
+including its MCP registration and system-prompt rules.) When a release adds or renames a
+tool, a setting or rules, paste the [quick setup](#quick-setup-with-antigravity) prompt
+into `agy` again: it can be run any number of times. It replaces the rules between the
+`ping-expert` markers in `~/.gemini/GEMINI.md`, so keep rules of your own outside those
+markers. If you configured your client by hand, update your client's allowed-tool entries
+(for Antigravity, `permissions.allow` below) and any rules file of your own.
 
 ### Migrating from `ping-claude` (`0.5.0` or earlier)
 
@@ -203,14 +215,20 @@ pi install git:github.com/zihaofeng2001/ping-expert
 ```
 
 The Pi extension registers `ping-expert` with `exposure: "direct"`, sets `PING_EXPERT_WAIT=150`
-and Pi's MCP request `timeout` to `wait + 30` (overriding Pi's 60 s default), injects the
-checkpoint and rewrite rules into the system prompt, clamps oversized `wait_seconds` calls,
-resolves relative `workdir` values, and fills `caller_model` automatically from Pi's active
+and Pi's MCP request `timeout` to `max(60, wait + 30)` (180 s by default, overriding Pi's
+60 s default), injects the checkpoint and rewrite rules into the system prompt, clamps
+oversized `wait_seconds` calls to `max(0, timeout - 15)`, fills missing or resolves
+relative/`~` `workdir` values, and fills `caller_model` automatically from Pi's active
 model (so same-family second-advisor skipping works without relying on the model to know its
-own name; pass `caller_model: ""` to opt out).
+own name; pass `caller_model: ""` to opt out). Pi shares the same advisor sessions, state
+directory (`~/.local/state/ping-expert`), and file locks as Antigravity, Claude Code, and
+shell `ping-expert ask` calls on the same repository.
 
 To configure `PING_EXPERT_*` settings persistently for Pi, create
-`~/.pi/agent/ping-expert.json` (user-level only; shell environment variables override it):
+`~/.pi/agent/ping-expert.json` (or `$PI_CODING_AGENT_DIR/ping-expert.json` if set;
+user-level only — project files are never read, non-`PING_EXPERT_*` keys are ignored,
+strings/numbers/booleans are accepted with booleans mapped to `on`/`off`, and shell
+environment variables override it):
 
 ```json
 {
@@ -224,13 +242,16 @@ If you override `ping-expert` in `~/.pi/agent/mcp.json` instead, Pi replaces the
 extension's registration (so settings in `ping-expert.json` no longer reach the server):
 include `"exposure": "direct"`, a `"timeout"` of at least `180` (and larger than
 `PING_EXPERT_WAIT`, since Pi defaults to `codemode` and 60 s), and any `env` entries
-directly in `mcp.json`.
+directly in `mcp.json`. If you disable `ping-expert` (`"enabled": false`) or switch it to
+`codemode` in `mcp.json`, the extension removes its system-prompt rules too.
 
 For `status` or `reset` when `ping-expert` is only installed as a Pi package, run
 `python3 ~/.pi/agent/git/github.com/zihaofeng2001/ping-expert/ping_expert.py status`.
 Shell commands read `PING_EXPERT_*` from your shell environment rather than
 `ping-expert.json`, so export `PING_EXPERT_HOME` or `PING_EXPERT_SCOPE` if you customized
-them there.
+them there. To uninstall the Pi package later, run
+`pi remove git:github.com/zihaofeng2001/ping-expert` (then `/reload` or start a new Pi
+session; your advisor sessions and logs under `~/.local/state/ping-expert` are kept).
 
 **Claude Code** (for example Sonnet workers that ping a Fable advisor)
 
@@ -295,7 +316,9 @@ and lets the model read a description when it is about to call the tool, so ther
 rules reach the model only once it pings. Put the rules in
 [GEMINI.sample.md](GEMINI.sample.md) into the worker's rules file (`AGENTS.md`,
 `GEMINI.md`, or similar) to have them in place from the first message. Without that,
-the worker does not ping on its own. The quick setup does it for you.
+the worker does not ping on its own. The quick setup does it for you. (In Pi, the package
+extension injects these rules into the system prompt automatically, so no rules file edit
+is needed.)
 
 Claude only has the tools `Read`, `Grep` and `Glob`, so it cannot run `git diff`.
 `ping-expert` does that for it: every ping carries `git status --short` and
@@ -322,7 +345,9 @@ it says that it pinged, what the advisor raised, and what it did about it.
 The list is yours to change. It is in your rules file, between the `ping-expert`
 markers; edit it there to say what counts as important in your work, for example
 "before any change under `billing/`". To go back to pings only when you ask, set
-`PING_EXPERT_PROACTIVE=off` and delete the checkpoint rules from your rules file.
+`PING_EXPERT_PROACTIVE=off` and delete the checkpoint rules from your rules file. (In Pi,
+setting `PING_EXPERT_PROACTIVE` to `off` or `false` in `ping-expert.json` automatically
+omits the checkpoint rules from the system prompt.)
 
 Each ping uses Claude at `xhigh` effort and takes a minute or more, and pings to one
 repository take turns. More checkpoints mean more waiting and more usage.
@@ -524,7 +549,9 @@ For headless runs, also allow `mcp(ping-expert/run_subagent)` and
 
 Say "subagents" outright. A worker that is not told to delegate often writes the code
 itself or uses the subagents its own CLI comes with. To make it the habit, put the
-subagent rules of [GEMINI.sample.md](GEMINI.sample.md) into the worker's rules file.
+subagent rules of [GEMINI.sample.md](GEMINI.sample.md) into the worker's rules file. (In
+Pi, setting `PING_EXPERT_SUBAGENTS` to `on` or `true` in `ping-expert.json` enables the
+tools and adds the subagent rules to the system prompt automatically.)
 
 | Tool | Purpose |
 |---|---|
@@ -601,7 +628,8 @@ connection to its model; commands such as `ssh` do not get out in the first plac
 
 ## Configuration
 
-All settings are environment variables of the `ping-expert` process.
+All settings are environment variables of the `ping-expert` process. In Pi, set any of
+them in `~/.pi/agent/ping-expert.json` (shell environment variables take precedence).
 
 | Variable | Default | Meaning |
 |---|---|---|
@@ -611,7 +639,7 @@ All settings are environment variables of the `ping-expert` process.
 | `PING_EXPERT_SECOND` | not set | Model of [the second advisor](#a-second-advisor), as `agy models` names it, for example `gemini-4-carbon-high`. Not set or `off`: only Claude is asked. |
 | `PING_EXPERT_AGY_BIN` | `agy` | Path of the Antigravity CLI, for the second advisor. |
 | `PING_EXPERT_PROACTIVE` | `on` | `on` tells the worker to ping on its own at the checkpoints. `off` leaves pings to your request. |
-| `PING_EXPERT_WAIT` | `50` | Seconds a tool call blocks before it returns a ticket. Raise it if your client allows long tool calls, and keep it below the client's own limit. |
+| `PING_EXPERT_WAIT` | `50` (`150` in Pi) | Seconds a tool call blocks before it returns a ticket. Raise it if your client allows long tool calls, and keep it below the client's own limit. |
 | `PING_EXPERT_TIMEOUT` | `1800` | Seconds before one advisor call or one subagent run is abandoned. `0` means no limit. |
 | `PING_EXPERT_SCOPE` | per repository, or per directory outside git | Name of the advisor to use. Set one value everywhere to share a single advisor across repositories. |
 | `PING_EXPERT_THREAD` | random | Label for this worker thread in the advisor's view. A label alone starts no [branch](#branches). |

@@ -3,6 +3,11 @@
   "version": "0.7.0",
   "description": "Read-only expert advisors (Claude, plus an optional second advisor) and optional Codex subagents for Pi.",
   "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/zihaofeng2001/ping-expert.git"
+  },
+  "homepage": "https://github.com/zihaofeng2001/ping-expert#readme",
   "type": "module",
   "keywords": [
     "pi-package"
