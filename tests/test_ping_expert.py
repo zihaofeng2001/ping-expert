@@ -1500,6 +1500,89 @@ class PingExpertTest(unittest.TestCase):
         self.assertEqual(text.count("<expert_opinion"), 1)
         self.assertIn("disallowed tool (custom_tool_call)", text)
 
+        # Codex prompt explicitly forbids MCP calls, while built-in empty codex resource-listing probes are allowed
+        self.assertIn("list_mcp_resources", ping_expert.CODEX_ADVISOR_PROMPT)
+        self.assertIn("read_mcp_resource", ping_expert.CODEX_ADVISOR_PROMPT)
+        allowed_mcp = [
+            {"type": "item.started", "item": {
+                "id": "m1", "type": "mcp_tool_call", "server": "codex",
+                "tool": "list_mcp_resources", "arguments": {}, "status": "in_progress",
+            }},
+            {"type": "item.completed", "item": {
+                "id": "m1", "type": "mcp_tool_call", "server": "codex",
+                "tool": "list_mcp_resources", "arguments": {"server": None},
+                "result": {"content": [{"type": "text", "text": '{"resources":[]}'}], "structured_content": None},
+                "status": "completed",
+            }},
+            {"type": "item.started", "item": {
+                "id": "m2", "type": "mcp_tool_call", "server": "codex",
+                "tool": "list_mcp_resource_templates", "arguments": {}, "status": "in_progress",
+            }},
+            {"type": "item.completed", "item": {
+                "id": "m2", "type": "mcp_tool_call", "server": "codex",
+                "tool": "list_mcp_resource_templates", "arguments": {},
+                "result": {"content": [{"type": "text", "text": '{"resourceTemplates":[]}'}]},
+                "status": "completed",
+            }},
+        ]
+        text, failed = self.client(
+            PING_EXPERT_ADVISORS="codex:gpt-6.3-astra:max",
+            FAKE_CODEX_EVENTS=json.dumps(allowed_mcp),
+        ).tool("ask_expert", question="empty mcp probe?")
+        self.assertFalse(failed, text)
+        self.assertIn("FAKE CODEX ADVISOR on: empty mcp probe?", text)
+
+        # All other MCP calls (read_mcp_resource, other server, targeted server arg, non-empty result,
+        # malformed/unhashable fields, completion-only or item.updated) still halt immediately (fail closed)
+        rejected_cases = [
+            ("read_mcp_resource", [
+                {"type": "item.started", "item": {
+                    "id": "r1", "type": "mcp_tool_call", "server": "codex",
+                    "tool": "read_mcp_resource", "arguments": {"uri": "x://y"},
+                }},
+            ], "mcp_tool_call:codex/read_mcp_resource"),
+            ("other server", [
+                {"type": "item.started", "item": {
+                    "id": "r2", "type": "mcp_tool_call", "server": "other",
+                    "tool": "list_mcp_resources", "arguments": {},
+                }},
+            ], "mcp_tool_call:other/list_mcp_resources"),
+            ("server arg", [
+                {"type": "item.started", "item": {
+                    "id": "r3", "type": "mcp_tool_call", "server": "codex",
+                    "tool": "list_mcp_resources", "arguments": {"server": "prod"},
+                }},
+            ], "mcp_tool_call:codex/list_mcp_resources"),
+            ("non-empty completed result", [
+                {"type": "item.completed", "item": {
+                    "id": "r4", "type": "mcp_tool_call", "server": "codex",
+                    "tool": "list_mcp_resources", "arguments": {},
+                    "result": {"content": [{"type": "text", "text": '{"resources":[{"uri":"secret://a"}]}'}]},
+                }},
+            ], "mcp_tool_call:codex/list_mcp_resources(non-empty)"),
+            ("unhashable list tool", [
+                {"type": "item.started", "item": {
+                    "id": "r5", "type": "mcp_tool_call", "server": "codex",
+                    "tool": ["list_mcp_resources"], "arguments": {},
+                }},
+            ], "mcp_tool_call:codex/?"),
+            ("missing server and tool on item.updated", [
+                {"type": "item.updated", "item": {"id": "r6", "type": "mcp_tool_call"}},
+                {"type": "item.started", "item": {"id": "r7", "type": "custom_tool_call"}},
+            ], "disallowed tool (mcp_tool_call)"),
+        ]
+        for label, events, expected in rejected_cases:
+            started = time.time()
+            text, failed = self.client(
+                PING_EXPERT_ADVISORS="claude:claude-fable-5-2:xhigh,codex:gpt-6.3-astra:max",
+                FAKE_CODEX_EVENTS=json.dumps(events),
+                FAKE_CODEX_HANG_AFTER_EVENTS="1",
+            ).tool("ask_expert", question="reject %s?" % label)
+            self.assertFalse(failed, (label, text))
+            self.assertLess(time.time() - started, 10, label)
+            self.assertEqual(text.count("<expert_opinion"), 1, (label, text))
+            self.assertIn(expected, text, (label, text))
+
         # Symmetric PING_EXPERT_ADVISOR_TIMEOUT stops slow Codex OR slow Claude without losing peers
         started = time.time()
         text, failed = self.client(PING_EXPERT_ADVISORS="claude:claude-fable-5-2:xhigh,codex:gpt-6.3-astra:max",

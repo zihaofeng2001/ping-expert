@@ -96,6 +96,9 @@ ADVISOR_BACKENDS = ("claude", "agy", "codex")
 CODEX_ADVISOR_ALLOWED_ITEMS = frozenset({
     "agent_message", "reasoning", "command_execution", "todo_list", "error",
 })
+CODEX_ADVISOR_ALLOWED_MCP_TOOLS = frozenset({
+    "list_mcp_resources", "list_mcp_resource_templates",
+})
 RECENT = 86400  # seconds: older pings of other branches are not listed to the advisor
 # An error of a CLI that means the network is gone, not that the work is wrong.
 NETWORK_ERROR = re.compile(r"connection|network|reconnect|ECONN|ENOTFOUND|EAI_AGAIN|ETIMEDOUT|EHOSTUNREACH|"
@@ -144,6 +147,8 @@ CODEX_ADVISOR_PROMPT = (
     "You are an independent read-only expert advisor for a coding agent (the worker). You are "
     "running in a read-only sandbox from an isolated neutral working directory (not the worker's "
     "checkout): do not try to edit or write files, run mutating commands, or access the network. "
+    "No MCP servers or MCP resources are configured: do not call list_mcp_resources, "
+    "list_mcp_resource_templates, read_mcp_resource, or any other MCP tool. "
     "Read files in the worker's checkout by their absolute path under workdir (listed below). "
     "Start no subagents, swarms or scheduled tasks, and ask no other advisor. You have no memory "
     "of earlier pings. Other independent advisors may answer the same ping in parallel and none "
@@ -2014,6 +2019,59 @@ def run_agy_advisor(model, parts, diff_info, files_lines, workdir, home, ping_id
     return {"answer": answer, "model": model, "effort": None}
 
 
+def _clean_diag_token(value):
+    return " ".join(value.split())[:80] if isinstance(value, str) else ""
+
+
+def _mcp_result_non_empty(result):
+    """Return True if a completed list_mcp_resources* result exposes any non-empty resource list."""
+    if not isinstance(result, dict):
+        return False
+    payloads = []
+    structured = result.get("structured_content")
+    if isinstance(structured, dict):
+        payloads.append(structured)
+    content = result.get("content")
+    if isinstance(content, list):
+        for entry in content:
+            if isinstance(entry, dict) and isinstance(entry.get("text"), str):
+                try:
+                    parsed = json.loads(entry["text"])
+                except ValueError:
+                    continue
+                if isinstance(parsed, dict):
+                    payloads.append(parsed)
+    for payload in payloads:
+        for key in ("resources", "resourceTemplates", "resource_templates"):
+            val = payload.get(key)
+            if isinstance(val, list) and len(val) > 0:
+                return True
+    return False
+
+
+def codex_disallowed_item(kind, item):
+    """Return a sanitized diagnostic label if a Codex advisor ThreadItem is disallowed, else None.
+    Fails closed on any malformed or non-string fields without raising."""
+    if not isinstance(item, dict):
+        return "(unknown)"
+    raw_type = item.get("type")
+    what = raw_type if isinstance(raw_type, str) and raw_type else ""
+    if what in CODEX_ADVISOR_ALLOWED_ITEMS:
+        return None
+    if what == "mcp_tool_call":
+        server, tool, args = item.get("server"), item.get("tool"), item.get("arguments")
+        s_clean, t_clean = _clean_diag_token(server), _clean_diag_token(tool)
+        label = ("mcp_tool_call:%s/%s" % (s_clean or "?", t_clean or "?")
+                 if (s_clean or t_clean) else "mcp_tool_call")
+        args_ok = args is None or (isinstance(args, dict) and not args.get("server"))
+        if server == "codex" and isinstance(tool, str) and tool in CODEX_ADVISOR_ALLOWED_MCP_TOOLS and args_ok:
+            if kind == "item.completed" and _mcp_result_non_empty(item.get("result")):
+                return label + "(non-empty)"
+            return None
+        return label
+    return _clean_diag_token(what) or "(unknown)"
+
+
 def run_codex_advisor(model, effort, parts, diff_info, files_lines, workdir, home, ping_id, on_start):
     """One answer of a Codex peer advisor: a fresh, read-only run of the Codex CLI."""
     fast = switch("CODEX_FAST", "on")
@@ -2042,6 +2100,8 @@ def run_codex_advisor(model, effort, parts, diff_info, files_lines, workdir, hom
             on_start(proc)
 
     def seen(line):
+        if got["disallowed"]:
+            return
         try:
             event = json.loads(line)
         except ValueError:
@@ -2056,14 +2116,14 @@ def run_codex_advisor(model, effort, parts, diff_info, files_lines, workdir, hom
                 got["error"] = str(event["error"].get("message") or got["error"])
         elif kind == "error" and "reconnecting" not in str(event.get("message")).lower():
             got["error"] = str(event.get("message") or got["error"])
-        elif kind in ("item.started", "item.completed"):
-            what = str(item.get("type") or "")
-            if what not in CODEX_ADVISOR_ALLOWED_ITEMS:
-                got["disallowed"] = what or "(unknown)"
+        elif kind in ("item.started", "item.updated", "item.completed"):
+            bad = codex_disallowed_item(kind, item)
+            if bad:
+                got["disallowed"] = bad
                 if got["proc"] and got["proc"].poll() is None:
                     halt(got["proc"], hard=True)
                 return
-            if kind == "item.completed" and what == "agent_message":
+            if kind == "item.completed" and item.get("type") == "agent_message":
                 text = str(item.get("text") or "")
                 if text.strip():
                     got["answer"] = text

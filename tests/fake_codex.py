@@ -72,6 +72,12 @@ if is_advisor and os.environ.get("FAKE_CODEX_DISALLOWED"):
     emit({"type": "item.started", "item": {"id": "item_bad", "type": os.environ["FAKE_CODEX_DISALLOWED"]}})
     time.sleep(30)
 
+if is_advisor and os.environ.get("FAKE_CODEX_EVENTS"):
+    for ev in json.loads(os.environ["FAKE_CODEX_EVENTS"]):
+        emit(ev)
+    if os.environ.get("FAKE_CODEX_HANG_AFTER_EVENTS"):
+        time.sleep(30)
+
 offline = float(os.environ.get("FAKE_OFFLINE", "0"))
 if offline and not is_advisor:
     emit({"type": "error", "message": "Reconnecting... 2/5 (stream disconnected before completion: "
