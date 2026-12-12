@@ -2298,7 +2298,7 @@ def ask(question, workdir, thread, context="", paths=(), advisors=None, branch=F
          "label": spec["label"], "spec": spec["spec"]}
         for spec in active
     ]
-    procs, procs_lock, runs, dropped = [], threading.Lock(), [], threading.Event()
+    procs, procs_lock, runs, done_events, dropped = [], threading.Lock(), [], [], threading.Event()
 
     def running(proc):
         with procs_lock:
@@ -2313,58 +2313,70 @@ def ask(question, workdir, thread, context="", paths=(), advisors=None, branch=F
         for proc in live:
             if proc.poll() is None:
                 halt(proc)
+        deadline = time.time() + 5
+        for done in done_events:
+            done.wait(max(0, deadline - time.time()))
         for run in runs:
-            run.join(5)
+            run.join(max(0, deadline - time.time()))
 
     for spec, result in zip(active, results):
         started = time.time()
+        done = threading.Event()
+        done_events.append(done)
 
-        def run_peer(spec=spec, result=result, started=started):
+        def run_peer(spec=spec, result=result, started=started, done=done):
             try:
-                if dropped.is_set():
-                    return
-                if spec["backend"] == "claude":
-                    reply = consult_claude(spec, parts, diff_info, question, context, workdir, home,
-                                           thread_label, branch, running, ping_id, log_extra, cancel=dropped)
+                try:
+                    if dropped.is_set():
+                        return
+                    if spec["backend"] == "claude":
+                        reply = consult_claude(spec, parts, diff_info, question, context, workdir, home,
+                                               thread_label, branch, running, ping_id, log_extra, cancel=dropped)
+                        result["answer"] = reply["answer"]
+                        result["model"] = reply["model"]
+                        result["effort"] = reply["effort"]
+                        return
+                    if spec["backend"] == "codex":
+                        reply = run_codex_advisor(spec["model"], spec["effort"], parts, diff_info, files_lines,
+                                                  workdir, home, ping_id, running)
+                    else:
+                        reply = run_agy_advisor(spec["model"], parts, diff_info, files_lines,
+                                                workdir, home, ping_id, running)
                     result["answer"] = reply["answer"]
                     result["model"] = reply["model"]
                     result["effort"] = reply["effort"]
+                except Exception as e:
+                    result["error"] = str(e)
+                if spec["backend"] == "claude" or dropped.is_set() or STOPPING.is_set():
                     return
-                if spec["backend"] == "codex":
-                    reply = run_codex_advisor(spec["model"], spec["effort"], parts, diff_info, files_lines,
-                                              workdir, home, ping_id, running)
-                else:
-                    reply = run_agy_advisor(spec["model"], parts, diff_info, files_lines,
-                                            workdir, home, ping_id, running)
-                result["answer"] = reply["answer"]
-                result["model"] = reply["model"]
-                result["effort"] = reply["effort"]
-            except Exception as e:
-                result["error"] = str(e)
-            if spec["backend"] == "claude" or dropped.is_set() or STOPPING.is_set():
-                return
-            ended = time.time()
-            entry = {
-                "ping_id": ping_id, "ts": started, "ended": ended,
-                "seconds": round(ended - started, 1), "thread": thread_label,
-                "workdir": workdir, "backend": result["backend"], "advisor": result["spec"],
-                "model": result["model"], "question": question,
-            }
-            if result["effort"]:
-                entry["effort"] = result["effort"]
-            if log_extra:
-                entry.update(log_extra)
-            if "answer" in result:
-                entry["answer"] = result["answer"]
-            if "error" in result:
-                entry["error"] = result["error"]
-            append(os.path.join(home, "log.jsonl"), json.dumps(entry) + "\n")
+                ended = time.time()
+                entry = {
+                    "ping_id": ping_id, "ts": started, "ended": ended,
+                    "seconds": round(ended - started, 1), "thread": thread_label,
+                    "workdir": workdir, "backend": result["backend"], "advisor": result["spec"],
+                    "model": result["model"], "question": question,
+                }
+                if result["effort"]:
+                    entry["effort"] = result["effort"]
+                if log_extra:
+                    entry.update(log_extra)
+                if "answer" in result:
+                    entry["answer"] = result["answer"]
+                if "error" in result:
+                    entry["error"] = result["error"]
+                append(os.path.join(home, "log.jsonl"), json.dumps(entry) + "\n")
+            finally:
+                done.set()
 
         t = threading.Thread(target=run_peer, daemon=False)
         runs.append(t)
         t.start()
 
     try:
+        # Wait on Event rather than Thread.join() directly: CPython 3.9.8+ (bpo-45274/GH-102126)
+        # mistakenly releases a live thread's _tstate_lock if Thread.join() is interrupted by SystemExit.
+        for done in done_events:
+            done.wait()
         for run in runs:
             run.join()
     except BaseException:
