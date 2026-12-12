@@ -59,6 +59,11 @@ describe("loadConfigFile & resolveConfig", () => {
 				JSON.stringify({
 					$schema: "ignored",
 					PATH: "/evil/bin",
+					PING_EXPERT_ADVISORS: [
+						"claude:claude-fable-5-2:xhigh",
+						"agy:gemini-4-carbon-high",
+						"codex:gpt-6.3-astra:max",
+					],
 					PING_EXPERT_SECOND: "gemini-4-carbon-high",
 					PING_EXPERT_SUBAGENTS: true,
 					PING_EXPERT_PROACTIVE: false,
@@ -74,11 +79,34 @@ describe("loadConfigFile & resolveConfig", () => {
 			assert.equal(loaded.env.$schema, undefined);
 			assert.equal(loaded.env.PING_EXPERT_MODEL, undefined);
 			assert.equal(loaded.env.PING_EXPERT_EFFORT, undefined);
+			assert.equal(
+				loaded.env.PING_EXPERT_ADVISORS,
+				"claude:claude-fable-5-2:xhigh,agy:gemini-4-carbon-high,codex:gpt-6.3-astra:max",
+			);
 			assert.equal(loaded.env.PING_EXPERT_SECOND, "gemini-4-carbon-high");
 			assert.equal(loaded.env.PING_EXPERT_SUBAGENTS, "on");
 			assert.equal(loaded.env.PING_EXPERT_PROACTIVE, "off");
 			assert.equal(loaded.env.PING_EXPERT_WAIT, "90");
 			assert.equal(loaded.warnings.length, 1);
+
+			// Invalid PING_EXPERT_ADVISORS arrays (empty, comma-containing, non-string) are ignored with a warning
+			for (const bad of [[], ["claude:opus,agy:x"], [123]]) {
+				fs.writeFileSync(configPath, JSON.stringify({ PING_EXPERT_ADVISORS: bad }));
+				const badLoaded = loadConfigFile(configPath);
+				assert.equal(badLoaded.env.PING_EXPERT_ADVISORS, undefined);
+				assert.equal(badLoaded.warnings.length, 1);
+			}
+
+			// Restore valid config before checking processEnv precedence
+			fs.writeFileSync(
+				configPath,
+				JSON.stringify({
+					PING_EXPERT_SECOND: "gemini-4-carbon-high",
+					PING_EXPERT_SUBAGENTS: true,
+					PING_EXPERT_PROACTIVE: false,
+					PING_EXPERT_WAIT: 90,
+				}),
+			);
 
 			const resolved = resolveConfig({
 				agentDir: dir,
@@ -174,6 +202,8 @@ describe("buildPromptSection & extension lifecycle", () => {
 		assert.match(withBoth, /mcp__ping_expert__run_subagent/);
 		assert.match(withBoth, /at these checkpoints/);
 		assert.match(withBoth, /on the combined result/);
+		assert.match(withBoth, /attributing points by advisor model name/);
+		assert.match(withBoth, /each advisor's distinct or unique points by name/);
 
 		const noProactive = buildPromptSection({ proactive: false, subagents: true });
 		assert.doesNotMatch(noProactive, /at these checkpoints/);
@@ -279,10 +309,11 @@ describe("docs/pi-setup companion helpers & assets", () => {
 		assert.equal(isAnthropicModel("anthropic/claude-fable-5-2:xhigh"), true);
 		assert.equal(isAnthropicModel("anthropic/claude-mythos-5-2:xhigh"), true);
 		assert.equal(isAnthropicModel("claude-sonnet-5-5"), true);
-		assert.equal(isAnthropicModel("openai-codex/gpt-6.2-astra:medium"), false);
+		assert.equal(isAnthropicModel("openai-codex/gpt-6.3-astra:medium"), false);
 
+		assert.equal(isAstraModel("openai-codex/gpt-6.3-astra:medium"), true);
 		assert.equal(isAstraModel("openai-codex/gpt-6.2-astra:medium"), true);
-		assert.equal(isAstraModel("gpt-6.2-astra:high"), true);
+		assert.equal(isAstraModel("gpt-6.3-astra:high"), true);
 		assert.equal(isAstraModel("openai-codex/gpt-6.2-sol:medium"), false);
 		assert.equal(isAstraModel("anthropic/claude-fable-5-2:xhigh"), false);
 	});
@@ -306,7 +337,7 @@ describe("docs/pi-setup companion helpers & assets", () => {
 
 			assert.deepEqual(resolvePackageExtensionEntries(ponyPkg), [ponyEntry]);
 
-			const astra = resolveChildExtensions("openai-codex/gpt-6.2-astra:medium", { agentDir: dir, processEnv: {} });
+			const astra = resolveChildExtensions("openai-codex/gpt-6.3-astra:medium", { agentDir: dir, processEnv: {} });
 			assert.deepEqual(astra.args, ["-e", ponyEntry]);
 			assert.equal(astra.env?.PONYTAIL_DEFAULT_MODE, "full");
 			assert.equal(astra.env?.PONYTAIL_QUIET_STARTUP, "1");
@@ -372,6 +403,9 @@ describe("docs/pi-setup companion helpers & assets", () => {
 		const mythos = JSON.parse(fs.readFileSync(path.join(root, "docs", "pi-setup", "models.mythos.json"), "utf8"));
 		assert.equal(mythos.id, "claude-mythos-5-2");
 		assert.equal(mythos.api, "anthropic-messages");
+		const astra63 = JSON.parse(fs.readFileSync(path.join(root, "docs", "pi-setup", "models.astra63.json"), "utf8"));
+		assert.equal(astra63.id, "gpt-6.3-astra");
+		assert.equal(astra63.api, "openai-codex-responses");
 		const patch = fs.readFileSync(path.join(root, "docs", "pi-setup", "subagent-1.9.0.patch"), "utf8");
 		assert.match(patch, /subagent-companion\.ts/);
 		assert.match(patch, /--no-skills/);
@@ -383,5 +417,7 @@ describe("docs/pi-setup companion helpers & assets", () => {
 			const content = fs.readFileSync(path.join(root, "docs", "pi-setup", "agents", agent), "utf8");
 			assert.match(content, /managed-by: ping-expert SETUP_PI\.md/);
 		}
+		const codexAgent = fs.readFileSync(path.join(root, "docs", "pi-setup", "agents", "codex.md"), "utf8");
+		assert.match(codexAgent, /model: openai-codex\/gpt-6\.3-astra:medium/);
 	});
 });

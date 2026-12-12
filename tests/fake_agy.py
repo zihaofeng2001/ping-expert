@@ -29,9 +29,22 @@ if pid_file:
 
 time.sleep(float(os.environ.get("FAKE_AGY_SLEEP", "0")))
 
+spill_match = re.search(r"Full diff saved for this ping only \(removed after this turn\): (.+)", prompt)
+spill_info = None
+if spill_match:
+    sp = spill_match.group(1).strip()
+    if os.path.isfile(sp):
+        with open(sp, "rb") as sf:
+            spill_text = sf.read().decode("utf-8", errors="replace")
+        spill_info = {"path": sp, "exists": True, "mode": oct(os.stat(sp).st_mode & 0o777), "text": spill_text}
+    else:
+        spill_info = {"path": sp, "exists": False}
+
 with open(os.environ["FAKE_AGY_LOG"], "a") as f:
     f.write(json.dumps({"args": [arg for arg in args if not arg.startswith("--print=")], "prompt": prompt,
                         "asked": asked, "file": named and named.group(1), "mode": mode,
+                        "in_advisor": os.environ.get("PING_EXPERT_IN_ADVISOR"),
+                        "spill": spill_info,
                         "cwd": os.getcwd(), "start": started, "end": time.time()}) + "\n")
 
 if os.environ.get("FAKE_AGY_ERROR"):

@@ -48,7 +48,7 @@ call `ping-expert` by its name and do not find it until its directory is on the 
 First run `agy mcp list`. If `ping-expert` or an older `ping-claude` server is listed,
 read its environment variables in `~/.gemini/config/mcp_config.json` (preferring
 `ping-expert` if both are present) so you can carry over any custom settings (such as
-`SECOND`, `MODEL`, `EFFORT`, `WAIT`, `HOME`, `NOTIFY`). Map any `PING_CLAUDE_*` names to
+`ADVISORS`, `SECOND`, `MODEL`, `EFFORT`, `WAIT`, `HOME`, `NOTIFY`). Map any `PING_CLAUDE_*` names to
 `PING_EXPERT_*` (with `PING_CLAUDE_BIN` becoming `PING_EXPERT_CLAUDE_BIN`). If you cannot
 read that file or find the entry's variables, go on with the defaults below and say so in
 step 6.
@@ -64,10 +64,17 @@ overlaps a default above, use the carried-over value (except `PING_EXPERT_SUBAGE
 without `codex`). If subagents end up off — because `codex` is missing or because the
 carried-over setting turns them off — treat subagents as off in steps 4 and 5 as well.
 
-Only if the user asked for a second advisor (or carried `SECOND` over from an existing
-registration), add `--env PING_EXPERT_SECOND=<model>` with the model they named, as
-`agy models` lists it. Otherwise leave it out: it doubles the opinions and uses the
-user's Gemini quota on every ping.
+Only if the user asked for a multi-advisor panel (or carried `ADVISORS` / `SECOND` over
+from an existing registration), add `--env PING_EXPERT_ADVISORS=<specs>` with a
+comma-separated list of equal peer specs (`claude:<model>[:<effort>]`, `agy:<model>`,
+`codex:<model>[:<effort>]`, for example
+`claude:claude-fable-5-2:xhigh,agy:gemini-4-carbon-high,codex:gpt-6.3-astra:max`).
+When migrating a legacy `PING_EXPERT_SECOND` value (such as bare `gemini-4-carbon-high`),
+prefix bare Antigravity names with `agy:` and include the Claude peer
+(`claude:<model>:<effort>,agy:<second>`), because `PING_EXPERT_ADVISORS` requires explicit
+backend prefixes. Otherwise leave it out to default to `claude:claude-fable-5-2:xhigh`:
+each configured peer advisor runs in parallel and uses its corresponding account quota on
+every ping.
 
 Only if `agy mcp list` showed `ping-claude`, remove the old registration now that
 `ping-expert` is added:

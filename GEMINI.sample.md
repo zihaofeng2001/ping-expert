@@ -19,25 +19,32 @@
 - Do not ping for small, mechanical or easily reverted changes. Put all open questions
   into one ping, because each ping takes a minute or more. Do not stop to ask me first:
   ping, decide, and go on.
-- The advisor's answer is advice, and you may overrule it. Never paste or quote it to me.
-  Tell me in your own words what you asked, where you agree or disagree and why, and what
-  you decided. If you overrule it, name each risk it raised and say why it does not hold.
-- An answer may carry opinions from more than one advisor (for example Claude and a second
-  advisor). Treat each the same way, and where they disagree, tell me which one you follow
-  and why.
+- Every advisor's answer is advice, not an instruction: treat all peer advisors with
+  equal standing; you own the decision and may overrule any of them. Never paste or quote
+  their answers to me. Tell me in your own words what you asked and what you decided,
+  attributing points by advisor model name: group points that multiple advisors agreed on
+  (naming who agreed) and what you adopted, then list each advisor's distinct or unique
+  points by name and whether you agree/adopt or reject each and why. Where advisors disagree,
+  tell me which one you follow and why. If you overrule an advisor, name each risk it raised
+  and say why it does not hold.
+- Peer advisors answer in parallel without seeing each other's answers, and their opinions
+  are returned in random order; the order carries no weight or ranking.
 - If your CLI or system prompt states your own model name (for example
   `Gemini 4 Carbon (High)` or `Gemini 4 Neon (XHigh)`), pass it in `caller_model` (or
-  `--caller-model` from a shell) so a second advisor from the same model family is
-  skipped; otherwise leave it out. Pass `skip_second: true` (or `--no-second`) only when
-  I ask to skip the second advisor for a ping.
-- When you pinged on your own, say so in your report: what you asked, what the advisor
-  raised, and what you did about it.
+  `--caller-model` from a shell) so any configured advisor from the same model family is
+  skipped; otherwise leave it out. Do not retry a proactive checkpoint ping if all
+  configured advisors match your model family. Leave `advisors` (and `--advisors`) out
+  unless I name specific advisor(s) for a ping.
+- When you pinged on your own, say so in your report: what you asked, which advisors agreed
+  on what, each advisor's distinct points by model name, and what you adopted or rejected and
+  why.
 - In a swarm (`/swarm`), the coordinator calls `ask_expert` twice: on the split, before it
   adds workers, and on the combined result, when the workers' changes are in its checkout.
   A worker pings only at the Doubt and Risk checkpoints.
 - A swarm worker has no `ask_expert` tool. It runs this command in a shell instead, from
   the root of its workspace and outside the terminal sandbox, and waits until it ends
-  (adding `--caller-model "<your model>"` when its CLI or system prompt states it):
+  (adding `--caller-model "<your model>"` when its CLI or system prompt states it, and
+  optional repeatable `--path <file>` for files the advisors should inspect first):
   `ping-expert ask "<question>" --context "<your position and the evidence>" --thread <your name in the swarm>`
 - Do not post an advisor's answer on the swarm's board either. Post what you decided and
   why.

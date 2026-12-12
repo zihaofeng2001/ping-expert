@@ -26,7 +26,7 @@
 
   <!-- Title -->
   <text x="60" y="108" font-size="62" font-weight="700" class="mono">ping-expert</text>
-  <text x="60" y="160" font-size="30" class="muted">Read-only Claude (+ optional Carbon) advisors for every coding agent, plus Codex subagents.</text>
+  <text x="60" y="160" font-size="30" class="muted">Parallel read-only peer advisors (Claude, Carbon, Astra) for every coding agent, plus Codex subagents.</text>
 
   <!-- You -->
   <rect class="box" x="60" y="480" width="110" height="90" rx="16"/>
@@ -79,20 +79,20 @@
   <!-- Advisor lane -->
   <path class="line" d="M745,420 L846,420"/>
   <rect x="850" y="365" width="190" height="110" rx="16" fill="#f1f7ff" stroke="#0969da" stroke-width="2.5"/>
-  <text x="945" y="414" font-size="27" font-weight="600" text-anchor="middle">File lock</text>
-  <text x="945" y="446" font-size="19" text-anchor="middle" class="muted">one ping at a time</text>
+  <text x="945" y="414" font-size="27" font-weight="600" text-anchor="middle">Parallel</text>
+  <text x="945" y="446" font-size="19" text-anchor="middle" class="muted">equal peers · random</text>
   <text x="945" y="505" font-size="17" text-anchor="middle" class="muted">every ping carries</text>
   <text x="945" y="530" font-size="17" text-anchor="middle" class="mono muted">git status + git diff</text>
 
   <path d="M1040,420 L1216,420" fill="none" stroke="#c15f3c" stroke-width="2.5" marker-end="url(#arrow-accent)"/>
-  <text x="1128" y="405" font-size="14" font-weight="600" text-anchor="middle" class="mono accent">claude -p --resume</text>
+  <text x="1128" y="405" font-size="14" font-weight="600" text-anchor="middle" class="mono accent">in parallel</text>
 
-  <text x="1220" y="312" class="head">ADVISOR · READ-ONLY</text>
+  <text x="1220" y="312" class="head">PEER ADVISORS · READ-ONLY</text>
   <rect x="1220" y="330" width="320" height="180" rx="16" fill="#fdf1ea" stroke="#c15f3c" stroke-width="3"/>
-  <text x="1380" y="383" font-size="28" font-weight="700" text-anchor="middle">One Claude session</text>
-  <text x="1380" y="415" font-size="19" text-anchor="middle" class="muted">per repository and model</text>
+  <text x="1380" y="383" font-size="27" font-weight="700" text-anchor="middle">Peer advisor panel</text>
+  <text x="1380" y="415" font-size="18" text-anchor="middle" class="muted">Claude · Carbon · Astra (max)</text>
   <rect x="1249" y="441" width="262" height="44" rx="22" fill="#ffffff" stroke="#e8c4b3" stroke-width="1.5"/>
-  <text x="1380" y="469" font-size="17" font-weight="600" text-anchor="middle" class="mono accent">tools: Read, Grep, Glob</text>
+  <text x="1380" y="469" font-size="16" font-weight="600" text-anchor="middle" class="mono accent">read-only · none sees others</text>
 
   <!-- Subagent lane -->
   <text x="850" y="566" class="head">SUBAGENTS · WRITE CODE</text>
@@ -100,7 +100,7 @@
   <rect x="858" y="592" width="300" height="140" rx="16" fill="#f2fbf4" stroke="#6fbf80" stroke-width="2"/>
   <rect x="850" y="600" width="300" height="140" rx="16" fill="#eefaf0" stroke="#1a7f37" stroke-width="2.5"/>
   <text x="1000" y="646" font-size="27" font-weight="700" text-anchor="middle">Codex subagents</text>
-  <text x="1000" y="677" font-size="19" text-anchor="middle" class="muted">GPT-6.2-Astra · many, in parallel</text>
+  <text x="1000" y="677" font-size="19" text-anchor="middle" class="muted">GPT-6.3-Astra · many, in parallel</text>
   <text x="1000" y="712" font-size="16" font-weight="600" text-anchor="middle" class="mono green">codex exec · sandboxed</text>
   <path class="line" d="M745,670 L846,670"/>
 

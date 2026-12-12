@@ -29,7 +29,7 @@ step and error in Step 10 rather than improvising another way.
   - Ponytail (`npm:@dietrichgebert/ponytail`) installed as a filtered package so it stays
     updated via `pi update` while applying **only** to Astra subagents (never to main Pi
     sessions or Claude subagents),
-  - Pi-local `subagent` workers (`codex` on `openai-codex/gpt-6.2-astra:medium`, `fable`
+  - Pi-local `subagent` workers (`codex` on `openai-codex/gpt-6.3-astra:medium`, `fable`
     on `anthropic/claude-fable-5-2:xhigh`, and opt-in `mythos` on
     `anthropic/claude-mythos-5-2:xhigh`).
 
@@ -68,14 +68,18 @@ Run `pi --version`, `python3 --version`, and `claude --version`.
   run this setup again. Note that Pi's Anthropic OAuth plugin does **not** replace the
   signed-in `claude` CLI that `ping-expert`'s read-only advisor runs.
 
-Only if the user asked for a second advisor (such as `gemini-4-carbon-high`):
+Only if the user asked for a multi-advisor panel in `PING_EXPERT_ADVISORS` (for example
+`["claude:claude-fable-5-2:xhigh", "agy:gemini-4-carbon-high", "codex:gpt-6.3-astra:max"]`):
 
-- Check `command -v agy`.
-- If `agy` is present, verify the requested model name appears in `agy models` using a
-  short timeout (for example, 10 seconds via `python3` `subprocess.run(..., timeout=10)`
-  so an unauthenticated `agy` cannot hang).
-- If `agy` is missing, times out, or does not list that model, leave the second advisor
-  off and report why in Step 10.
+- For each `agy:<model>` entry: check `command -v agy`, and if present verify the model
+  name appears in `agy models` using a short timeout (for example, 10 seconds via
+  `python3` `subprocess.run(..., timeout=10)` so an unauthenticated `agy` cannot hang).
+  Drop any entry whose CLI is missing, times out, or does not list that model, and report
+  why in Step 10.
+- For each `codex:<model>[:<effort>]` entry: check `codex --version` (0.177.1+ tested).
+  Drop any entry if `codex` is missing, and report why in Step 10.
+- For each `claude:<model>[:<effort>]` entry: `claude --version` was already verified
+  above.
 
 ### 2. Install (or update) `ping-expert` as a Pi package
 
@@ -123,10 +127,12 @@ ignored. Record any matching entry and report it in Step 10.
 `PING_EXPERT_SUBAGENTS` to `off`. Do not create `$AGENT_DIR/ping-expert.json` unless a
 non-default value is actually needed:
 
-- **Second advisor**: only if the user asked for a second advisor and Step 1 verified the
-  model in `agy models`, set `"PING_EXPERT_SECOND": "<verified-model>"` (only if
-  `PING_EXPERT_SECOND` is not already set — never overwrite an existing `"off"` or custom
-  model).
+- **Peer advisor panel**: only if the user asked for a multi-advisor panel and Step 1
+  verified the requested CLIs/models, set `"PING_EXPERT_ADVISORS"` (as a JSON string
+  array, for example
+  `["claude:claude-fable-5-2:xhigh", "agy:gemini-4-carbon-high", "codex:gpt-6.3-astra:max"]`,
+  or a comma-separated string) — only if neither `PING_EXPERT_ADVISORS` nor legacy
+  `PING_EXPERT_SECOND` is already configured.
 - **Built-in Codex subagents (Part A only, no Part B)**: only if the user explicitly asked
   for `ping-expert`'s built-in sandboxed Codex subagents without Part B, and
   `codex --version` succeeds, set `"PING_EXPERT_SUBAGENTS": "on"` (unless already set).
@@ -281,49 +287,71 @@ For each target `$AGENT_DIR/agents/<name>.md`:
   safety edits such as narrowing `tools:` on `fable.md` are never overwritten on a
   re-run). If its contents differ from the template, note that in Step 10.
 
-### 9. Optional `claude-mythos-5-2` entry in `$AGENT_DIR/models.json`
+### 9. Ensure `gpt-6.3-astra` (and optional `claude-mythos-5-2`) in `$AGENT_DIR/models.json`
 
-**Opt-in only:** run this step **only** if the user explicitly asked for Claude Mythos.
+Whenever creating or merging into `$AGENT_DIR/models.json`:
+- If `$AGENT_DIR/models.json` does not exist yet, create it with this minimal wrapper
+  (never add top-level `baseUrl`, `api`, or `apiKey` on `providers["openai-codex"]` or
+  `providers["anthropic"]`, so Pi merges cleanly into each built-in provider catalog
+  without wiping built-in models):
 
-1. Check Anthropic auth status non-interactively:
+  ```json
+  {
+    "$schema": "https://pi.dev/schemas/models.schema.json",
+    "providers": {
+      "openai-codex": {
+        "models": [
+          "<model object from docs/pi-setup/models.astra63.json>"
+        ]
+      }
+    }
+  }
+  ```
 
-   ```bash
-   PI_CODING_AGENT_DIR="$AGENT_DIR" pi auth check --provider anthropic
-   ```
+- If `$AGENT_DIR/models.json` already exists, back it up to
+  `$AGENT_DIR/backups/ping-expert-setup-<timestamp>/` before writing (only if keys
+  actually change), merge with `python3` without touching other providers or keys, and
+  re-parse JSON.
 
-   `pi --list-models` hides unauthenticated providers, so only treat `pi --list-models`
-   as authoritative when `pi auth check --provider anthropic` exits `0` (`ready`).
-2. If Anthropic auth is `ready` and
-   `PI_CODING_AGENT_DIR="$AGENT_DIR" pi --list-models anthropic` already includes
-   `claude-mythos-5-2`, skip this step — Pi's built-in catalog already provides it.
-3. Otherwise read `$REPO_DIR/docs/pi-setup/models.mythos.json` (or fetch
-   `https://raw.githubusercontent.com/zihaofeng2001/ping-expert/main/docs/pi-setup/models.mythos.json`)
-   and merge that model object into `$AGENT_DIR/models.json` using `python3`:
-   - If `$AGENT_DIR/models.json` does not exist, create it with this exact minimal shape
-     (do **not** add `baseUrl`, `api`, or `apiKey` on `providers.anthropic`, so Pi merges
-     into its built-in Anthropic catalog):
+1. **`openai-codex/gpt-6.3-astra` (required for Part B's `codex.md` unless already built in):**
+   - Check Codex auth status non-interactively:
 
-     ```json
-     {
-       "$schema": "https://pi.dev/schemas/models.schema.json",
-       "providers": {
-         "anthropic": {
-           "models": [
-             "<model object from docs/pi-setup/models.mythos.json>"
-           ]
-         }
-       }
-     }
+     ```bash
+     PI_CODING_AGENT_DIR="$AGENT_DIR" pi auth check --provider openai-codex
      ```
 
-   - If `$AGENT_DIR/models.json` already exists, skip if `providers.anthropic.models`
-     already contains an object with `"id": "claude-mythos-5-2"`; otherwise back up to
-     `$AGENT_DIR/backups/...`, append the model object to `providers.anthropic.models`
-     without touching any other provider or key, and validate JSON.
-4. Step 10.2's `verify-pi-setup.mjs --expect-mythos` verifies both `claude-mythos-5-2` and
-   built-in `claude-fable-5-2` in Pi's `ModelRuntime` even before `pi auth login
-   anthropic`. If `hasFable` is false or `modelsError` is non-null, restore the
-   `models.json` backup and report the error.
+   - If `openai-codex` auth is `ready` and
+     `PI_CODING_AGENT_DIR="$AGENT_DIR" pi --list-models openai-codex` already includes
+     `gpt-6.3-astra`, skip adding it — Pi's built-in catalog already provides it.
+   - Otherwise read `$REPO_DIR/docs/pi-setup/models.astra63.json` (or fetch
+     `https://raw.githubusercontent.com/zihaofeng2001/ping-expert/main/docs/pi-setup/models.astra63.json`)
+     and add that model object to `providers["openai-codex"].models` in
+     `$AGENT_DIR/models.json` (skip if an entry with `"id": "gpt-6.3-astra"` already
+     exists).
+
+2. **`anthropic/claude-mythos-5-2` (opt-in only — run only if the user explicitly asked for Claude Mythos):**
+   - Check Anthropic auth status non-interactively:
+
+     ```bash
+     PI_CODING_AGENT_DIR="$AGENT_DIR" pi auth check --provider anthropic
+     ```
+
+     `pi --list-models` hides unauthenticated providers, so only treat `pi --list-models`
+     as authoritative when `pi auth check --provider anthropic` exits `0` (`ready`).
+   - If Anthropic auth is `ready` and
+     `PI_CODING_AGENT_DIR="$AGENT_DIR" pi --list-models anthropic` already includes
+     `claude-mythos-5-2`, skip adding it — Pi's built-in catalog already provides it.
+   - Otherwise read `$REPO_DIR/docs/pi-setup/models.mythos.json` (or fetch
+     `https://raw.githubusercontent.com/zihaofeng2001/ping-expert/main/docs/pi-setup/models.mythos.json`)
+     and add that model object to `providers["anthropic"].models` in
+     `$AGENT_DIR/models.json` (skip if an entry with `"id": "claude-mythos-5-2"` already
+     exists).
+
+3. Step 10.2's `verify-pi-setup.mjs --expect-companion` (plus `--expect-mythos` only if
+   Step 9.2 ran) verifies `gpt-6.3-astra` alongside built-in `openai-codex` models (and
+   `claude-mythos-5-2` alongside built-in `claude-fable-5-2`) in Pi's `ModelRuntime` even
+   before `pi auth login`. If any expected or built-in model is missing or `modelsError`
+   is non-null, restore the `models.json` backup and report the error.
 
 ---
 
@@ -355,14 +383,17 @@ Run:
      [--expect-mythos]
    ```
 
-   (Pass `--expect-companion` if Part B ran, and `--expect-mythos` if Step 9 ran.)
+   (Pass `--expect-companion` if Part B ran, and `--expect-mythos` only if Step 9.2
+   (Claude Mythos) ran.)
    - **Rollback rule**: only if `verify-pi-setup.mjs` ran and reported non-empty
      `subagentErrors`, move `$AGENT_DIR/extensions/subagent` to
      `$AGENT_DIR/backups/ping-expert-setup-<timestamp>/subagent-failed` so Pi still starts
      cleanly, and report the error. Do **not** roll back if `node` itself was missing or
      unsupported (just report that the load check could not run).
-   - If `verify-pi-setup.mjs` reports `modelsError` or `hasFable: false` after Step 9
-     modified `models.json`, restore the `models.json` backup and report the error.
+   - If `verify-pi-setup.mjs` reports `modelsError`, `hasAstra63: false`,
+     `hasOtherCodexModel: false`, or (when `--expect-mythos` ran) `hasMythos: false` /
+     `hasFable: false` after Step 9 modified `models.json`, restore the `models.json`
+     backup and report the error.
 
 3. `ping-expert` CLI sanity check:
 
@@ -371,8 +402,8 @@ Run:
    ```
 
    *(Note: shell `status` reads shell environment variables, not `$AGENT_DIR/ping-expert.json`,
-   so `second: off` in shell output is expected when `PING_EXPERT_SECOND` is set in
-   `ping-expert.json`.)*
+   so showing only the default `claude:claude-fable-5-2:xhigh` in shell output is expected
+   when `PING_EXPERT_ADVISORS` is configured in `ping-expert.json`.)*
 
 4. Non-interactive provider auth readiness (never read or print secrets):
 
@@ -388,12 +419,12 @@ Then report to the user:
 - what was installed and where (`$AGENT_DIR`),
 - which files were created, modified, backed up, or skipped (and why, including any
   `untested_base` note from Step 7 or existing agent `.md` files left untouched in Step 8),
-- whether a second advisor and the Part B companion stack are enabled,
+- which peer advisor(s) and whether the Part B companion stack are enabled,
 - any `mcp.json` or `PING_EXPERT_SUBAGENTS` conflict found,
 - exact login commands for any provider whose `pi auth check` was not `ready` (for example
   `pi auth login anthropic`, `pi auth login openai-codex`, or `pi auth login google-ai-ultra`),
-- if `claude-mythos-5-2` was added to `models.json`, a note to remove that manual entry
-  once Pi's built-in catalog includes it,
+- if `gpt-6.3-astra` or `claude-mythos-5-2` was added to `models.json`, a note to remove
+  each manual entry once Pi's built-in catalog includes it,
 - that the user should **start a new `pi` session** (rather than relying on `/reload` in
   an existing session) so package filtering, `models.json`, `extensions/subagent/`, and
   MCP server registration initialize cleanly,

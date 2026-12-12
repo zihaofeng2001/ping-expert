@@ -13,6 +13,7 @@ stderr when it fails without a JSON event.
 """
 import json
 import os
+import re
 import subprocess
 import sys
 import time
@@ -21,6 +22,7 @@ import uuid
 args = sys.argv[1:]
 prompt = sys.stdin.read()
 started = time.time()
+is_advisor = "-s" in args and "read-only" in args
 
 
 def value(flag):
@@ -31,7 +33,9 @@ def emit(event):
     print(json.dumps(event), flush=True)
 
 
-pid_file = os.environ.get("FAKE_PID")
+pid_file = os.environ.get("FAKE_CODEX_PID" if is_advisor else "FAKE_PID") or (
+    os.environ.get("FAKE_PID") if not is_advisor else None
+)
 if pid_file:
     with open(pid_file, "w") as f:
         f.write(str(os.getpid()))
@@ -57,15 +61,19 @@ def command_event(kind, command, exit_code=None):
 
 
 command = os.environ.get("FAKE_COMMAND")
-if command:
+if command and not is_advisor:
     command_event("item.started", command)
     if os.environ.get("FAKE_CHILD_PID"):  # it also inherits our stdout, the pipe ping-expert reads
         child = subprocess.Popen(["sleep", "30"], start_new_session=True)
         with open(os.environ["FAKE_CHILD_PID"], "w") as f:
             f.write(str(child.pid))
 
+if is_advisor and os.environ.get("FAKE_CODEX_DISALLOWED"):
+    emit({"type": "item.started", "item": {"id": "item_bad", "type": os.environ["FAKE_CODEX_DISALLOWED"]}})
+    time.sleep(30)
+
 offline = float(os.environ.get("FAKE_OFFLINE", "0"))
-if offline:
+if offline and not is_advisor:
     emit({"type": "error", "message": "Reconnecting... 2/5 (stream disconnected before completion: "
                                       "Connection reset by peer (os error 54))"})
     emit({"type": "item.completed", "item": {"id": "item_e", "type": "error",
@@ -75,24 +83,49 @@ if offline:
     time.sleep(offline)
     command_event("item.completed", "echo back", 0)
 
-if os.environ.get("FAKE_STDERR"):
+if os.environ.get("FAKE_STDERR") and not is_advisor:
     sys.stderr.write(os.environ["FAKE_STDERR"] + "\n")
     sys.exit(1)
 
-if os.environ.get("FAKE_FAIL"):
-    emit({"type": "error", "message": os.environ["FAKE_FAIL"]})
-    emit({"type": "turn.failed", "error": {"message": os.environ["FAKE_FAIL"]}})
+fail_msg = os.environ.get("FAKE_CODEX_ERROR") if is_advisor else os.environ.get("FAKE_FAIL")
+if fail_msg:
+    if is_advisor:  # simulate commentary emitted before failure; advisor must not return commentary
+        emit({"type": "item.completed", "item": {"id": "item_c", "type": "agent_message", "text": "Checking..."}})
+    emit({"type": "error", "message": fail_msg})
+    emit({"type": "turn.failed", "error": {"message": fail_msg}})
     sys.exit(1)
 
-time.sleep(float(os.environ.get("FAKE_SLEEP", "0")))
+sleep_for = float(os.environ.get("FAKE_CODEX_SLEEP", "0") if is_advisor else os.environ.get("FAKE_SLEEP", "0"))
+time.sleep(sleep_for)
 
-with open(os.environ["FAKE_LOG"], "a") as f:
+spill_match = re.search(r"Full diff saved for this ping only \(removed after this turn\): (.+)", prompt)
+spill_info = None
+if spill_match:
+    sp = spill_match.group(1).strip()
+    if os.path.isfile(sp):
+        with open(sp, "rb") as sf:
+            spill_text = sf.read().decode("utf-8", errors="replace")
+        spill_info = {"path": sp, "exists": True, "mode": oct(os.stat(sp).st_mode & 0o777), "text": spill_text}
+    else:
+        spill_info = {"path": sp, "exists": False}
+
+log_path = (os.environ.get("FAKE_CODEX_ADVISOR_LOG") if is_advisor else None) or os.environ["FAKE_LOG"]
+with open(log_path, "a") as f:
     f.write(json.dumps({"args": args, "prompt": prompt, "cwd": os.getcwd(),
                         "subagents": os.environ.get("PING_EXPERT_SUBAGENTS"),
+                        "in_advisor": os.environ.get("PING_EXPERT_IN_ADVISOR"),
+                        "git_locks": os.environ.get("GIT_OPTIONAL_LOCKS"),
+                        "spill": spill_info,
                         "start": started, "end": time.time()}) + "\n")
 
-task = prompt.split("Task:\n", 1)[-1].splitlines()[0]
-emit({"type": "item.completed", "item": {"id": "item_1", "type": "agent_message", "text": "Working on it."}})
-emit({"type": "item.completed", "item": {"id": "item_2", "type": "agent_message",
-                                         "text": "FAKE REPORT on: " + task}})
+if is_advisor and "Question:\n" in prompt:
+    question = prompt.split("Question:\n", 1)[-1].splitlines()[0]
+    emit({"type": "item.completed", "item": {"id": "item_1", "type": "agent_message", "text": "Checking files."}})
+    emit({"type": "item.completed", "item": {"id": "item_2", "type": "agent_message",
+                                             "text": "FAKE CODEX ADVISOR on: " + question}})
+else:
+    task = prompt.split("Task:\n", 1)[-1].splitlines()[0]
+    emit({"type": "item.completed", "item": {"id": "item_1", "type": "agent_message", "text": "Working on it."}})
+    emit({"type": "item.completed", "item": {"id": "item_2", "type": "agent_message",
+                                             "text": "FAKE REPORT on: " + task}})
 emit({"type": "turn.completed", "usage": {"output_tokens": 40}})

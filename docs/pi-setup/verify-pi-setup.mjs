@@ -8,8 +8,9 @@
  * - ping-expert registered its MCP server
  * - optional companion checks (no Ponytail extension/skills in main session,
  *   pi-anthropic-auth and local subagent loaded)
- * - models.json parses cleanly (and built-in claude-fable-5-2 survives when
- *   claude-mythos-5-2 is configured)
+ * - models.json parses cleanly (built-in openai-codex models survive when
+ *   gpt-6.3-astra is configured for the companion codex agent, and built-in
+ *   claude-fable-5-2 survives when claude-mythos-5-2 is configured)
  *
  * Usage:
  *   node verify-pi-setup.mjs \
@@ -124,9 +125,17 @@ const sections = beforeRes?.systemPromptOptions?.sections || {};
 const modelsError = session.modelRuntime.getError();
 const hasMythos = Boolean(session.modelRuntime.getModel("anthropic", "claude-mythos-5-2"));
 const hasFable = Boolean(session.modelRuntime.getModel("anthropic", "claude-fable-5-2"));
+const hasAstra63 = Boolean(session.modelRuntime.getModel("openai-codex", "gpt-6.3-astra"));
+const hasOtherCodexModel = session.modelRuntime
+	.getModels("openai-codex")
+	.some((m) => m.id !== "gpt-6.3-astra");
 
 if (modelsError) {
 	failures.push(`models.json error: ${modelsError}`);
+}
+if (opts.expectCompanion) {
+	if (!hasAstra63) failures.push("openai-codex/gpt-6.3-astra not found in ModelRuntime");
+	if (!hasOtherCodexModel) failures.push("built-in openai-codex models missing after models.json merge");
 }
 if (opts.expectMythos) {
 	if (!hasMythos) failures.push("anthropic/claude-mythos-5-2 not found in ModelRuntime");
@@ -152,6 +161,8 @@ const report = {
 	modelsError: modelsError ?? null,
 	hasFable,
 	hasMythos,
+	hasAstra63,
+	hasOtherCodexModel,
 	failures,
 };
 

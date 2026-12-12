@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "ping-expert"
 dynamic = ["version"]
-description = "Read-only expert advisors (Claude, plus an optional second advisor) that any coding agent can ping over MCP, plus optional Codex subagents."
+description = "A parallel panel of read-only expert advisors (Claude, Antigravity, Codex) that any coding agent can ping over MCP, plus optional Codex subagents."
 readme = "README.md"
 requires-python = ">=3.9"
 license = "MIT"

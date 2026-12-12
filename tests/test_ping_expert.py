@@ -75,6 +75,7 @@ class PingExpertTest(unittest.TestCase):
             PING_EXPERT_CODEX_BIN=fake_codex_bin,
             PING_EXPERT_AGY_BIN=fake_agy_bin,
             FAKE_AGY_LOG=os.path.join(self.tmp, "agy.jsonl"),
+            FAKE_CODEX_ADVISOR_LOG=os.path.join(self.tmp, "codex_advisor.jsonl"),
             PING_EXPERT_HOME=os.path.join(self.tmp, "state"),
             PING_EXPERT_SCOPE="test",
             FAKE_LOG=os.path.join(self.tmp, "calls.jsonl"),
@@ -297,7 +298,7 @@ class PingExpertTest(unittest.TestCase):
     def test_talkative_helper_model_is_not_taken_for_the_advisor(self):
         text, _ = self.client(FAKE_HELPER_TOKENS="999").tool("ask_expert", question="q", model="fable")
         self.assertIn('<expert_opinion model="claude-fable-5-2"', text)
-        self.assertIn("alias:    fable -> claude-fable-5-2", self.cli("status").stdout)
+        self.assertIn("alias:      fable -> claude-fable-5-2", self.cli("status").stdout)
 
     def assertGone(self, pid_file):
         with open(pid_file) as f:
@@ -386,9 +387,9 @@ class PingExpertTest(unittest.TestCase):
         self.assertNotIn("--fork-session", again["args"])
         self.assertNotIn("--resume", other["args"])  # each model has its own advisor and its own branches
         status = self.cli("status").stdout
-        self.assertIn("session:  claude-fable-5-2  pings=1", status)  # the branch left it as it was
-        self.assertIn("branch:   parser of claude-fable-5-2  pings=2", status)
-        self.assertIn("branch:   parser of claude-opus-5-5  pings=1", status)
+        self.assertIn("session:    claude-fable-5-2  pings=1", status)  # the branch left it as it was
+        self.assertIn("branch:     parser of claude-fable-5-2  pings=2", status)
+        self.assertIn("branch:     parser of claude-opus-5-5  pings=1", status)
 
     def test_branch_without_a_shared_advisor_starts_on_its_own(self):
         client = self.client()
@@ -408,7 +409,8 @@ class PingExpertTest(unittest.TestCase):
         self.assertIn("--fork-session", later["args"])  # a copy of what the shared advisor knows now
         self.assertEqual(self.flag(later, "--resume"), self.flag(plan, "--session-id"))
         self.assertNotEqual(self.flag(later, "--session-id"), self.flag(first, "--session-id"))
-        self.assertIn("on an earlier branch that you do not remember: threads/parser.md", later["prompt"])
+        self.assertIn("on an earlier branch that you do not remember: threads/claude-fable-5-2/parser.md",
+                      later["prompt"])
         self.assertNotIn("earlier branch", first["prompt"])
         self.assertEqual(self.stored()["claude-fable-5-2/parser"]["pings"], 1)
 
@@ -462,7 +464,8 @@ class PingExpertTest(unittest.TestCase):
         client.tool("ask_expert", question="And the lexer?", thread="lexer")
         parser, docs, shared, lexer = self.calls()
         self.assertNotIn("Other threads asked you", parser["prompt"])
-        self.assertIn("- parser: 1 ping, the last one 0 min ago: Is the token type right? (threads/parser.md)",
+        self.assertIn("- parser: 1 ping, the last one 0 min ago: Is the token type right? "
+                      "(threads/claude-fable-5-2/parser.md)",
                       docs["prompt"])
         self.assertNotIn("- docs:", docs["prompt"])  # a branch remembers its own pings
         for name in ("parser", "docs"):
@@ -476,7 +479,7 @@ class PingExpertTest(unittest.TestCase):
         self.assertIn("- lexer: 1 ping", docs["prompt"])
         self.assertIn("- parser: 1 ping", docs["prompt"])
         self.assertNotIn("Other threads asked you", more["prompt"])  # told once, and not again
-        kept = os.path.join(shared["cwd"], "threads")  # inside the directory the advisor's file tools reach
+        kept = os.path.join(shared["cwd"], "threads", "claude-fable-5-2")
         with open(os.path.join(kept, "parser.md")) as f:
             exchange = f.read()
         self.assertIn("Question:\nIs the token type\nright?\n", exchange)
@@ -488,10 +491,11 @@ class PingExpertTest(unittest.TestCase):
         os.mkdir(quick)
         with open(os.path.join(quick, "log.jsonl"), "w") as f:
             f.write(json.dumps({"ts": now - 0.1, "ended": now - 0.04, "seconds": 0.1, "branch": True,
+                                "model": "claude-fable-5-2", "answered_by": "claude-fable-5-2",
                                 "thread": "quick", "question": "fast?", "answer": "yes"}) + "\n")
-        self.assertEqual(ping_expert.other_branches(quick, "lexer", now - 0.02, False), [])
+        self.assertEqual(ping_expert.other_branches(quick, "lexer", now - 0.02, False, "claude-fable-5-2"), [])
         self.assertEqual(self.cli("reset").returncode, 0)
-        self.assertEqual(os.listdir(kept), [])
+        self.assertFalse(os.path.exists(kept))
 
     def test_shell_ask_with_a_thread_uses_a_branch(self):
         self.assertEqual(self.cli("ask", "the plan", PING_EXPERT_THREAD="coordinator").returncode, 0)
@@ -502,12 +506,12 @@ class PingExpertTest(unittest.TestCase):
         self.assertNotIn("on its own branch", plan["prompt"])  # a label from the environment is only a label
         self.assertIn("--fork-session", branch["args"])
         self.assertIn("[ping from worker thread Parser-worker, on its own branch |", branch["prompt"])
-        self.assertIn("branch:   Parser-worker of claude-fable-5-2  pings=1", self.cli("status").stdout)
-        kept = os.path.join(self.env["PING_EXPERT_HOME"], "test", "cwd", "threads")
+        self.assertIn("branch:     Parser-worker of claude-fable-5-2  pings=1", self.cli("status").stdout)
+        kept = os.path.join(self.env["PING_EXPERT_HOME"], "test", "cwd", "threads", "claude-fable-5-2")
         self.assertEqual(os.listdir(kept), ["Parser-worker.md"])
         self.assertEqual(self.cli("reset", "--model", "claude-fable-5-2").returncode, 0)
         self.assertIn("(none yet)", self.cli("status").stdout)
-        self.assertEqual(os.listdir(kept), [])  # with what its branches had asked
+        self.assertFalse(os.path.exists(kept))  # with what its branches had asked
         run = self.cli("ask", "q", "--thread", "...")
         self.assertEqual(run.returncode, 1)
         self.assertIn("thread must be a name", run.stderr)
@@ -532,12 +536,19 @@ class PingExpertTest(unittest.TestCase):
             self.assertIn("FAKE ANSWER to: where is state?", text)
             self.assertIn("FAKE SECOND on: where is state?", text)
             self.assertTrue(os.path.isfile(os.path.join(expected, "sessions.json")))
-            self.assertEqual(os.listdir(os.path.join(expected, "second")), [])
+            self.assertEqual(os.listdir(os.path.join(expected, "agy")), [])
         self.assertFalse(os.path.exists(os.path.join(self.workdir, "~")))
 
     def second_calls(self):
         try:
             with open(self.env["FAKE_AGY_LOG"]) as f:
+                return [json.loads(line) for line in f]
+        except OSError:
+            return []
+
+    def codex_advisor_calls(self):
+        try:
+            with open(self.env["FAKE_CODEX_ADVISOR_LOG"]) as f:
                 return [json.loads(line) for line in f]
         except OSError:
             return []
@@ -548,8 +559,8 @@ class PingExpertTest(unittest.TestCase):
         self.assertNotIn("second", text)
         self.assertNotIn("second advisor", client.request("initialize")["result"]["instructions"])
         self.assertEqual(self.second_calls(), [])
-        self.assertIn("second:   off", self.cli("status").stdout)
-        self.assertIn("second:   gemini-4-carbon-high",
+        self.assertIn("advisors:   claude:claude-fable-5-2:xhigh", self.cli("status").stdout)
+        self.assertIn("advisors:   claude:claude-fable-5-2:xhigh, agy:gemini-4-carbon-high",
                       self.cli("status", PING_EXPERT_SECOND="gemini-4-carbon-high").stdout)
         run = self.cli("serve", PING_EXPERT_SECOND="--dangerously-skip-permissions")
         self.assertEqual(run.returncode, 1)
@@ -564,42 +575,53 @@ class PingExpertTest(unittest.TestCase):
         client = self.client(PING_EXPERT_SECOND="gemini-4-carbon-high", FAKE_SLEEP="1", FAKE_AGY_SLEEP="1")
         for told in (client.request("initialize")["result"]["instructions"],
                      client.request("tools/list")["result"]["tools"][0]["description"]):
-            self.assertIn("a second advisor, the model gemini-4-carbon-high", told)
+            self.assertIn("Configured peer advisors (2", told)
+            self.assertIn("claude-fable-5-2 (xhigh)", told)
+            self.assertIn("gemini-4-carbon-high", told)
+            self.assertNotIn("second advisor", told.lower())
         text, failed = client.tool("ask_expert", question="Is the retry loop safe?", context="I think yes",
                                    paths=["retry.py"], workdir=self.workdir, wait_seconds=60)
         self.assertFalse(failed, text)
         self.assertIn('<expert_opinion model="claude-fable-5-2" effort="xhigh">\nFAKE ANSWER to: Is the retry', text)
         self.assertIn('<expert_opinion model="gemini-4-carbon-high">\nFAKE SECOND on: Is the retry loop safe?\n'
                       '</expert_opinion>', text)
-        self.assertIn("neither saw the other's answer", text)
+        self.assertIn("presented in random order", text)
+        self.assertIn("none saw another's answer", text)
+        self.assertIn("treat all advisors with equal standing", text)
+        self.assertIn("attributing every point by advisor model name", text)
+        self.assertIn("Group points that multiple advisors agreed on", text)
+        self.assertIn("list each advisor's distinct or unique points by name", text)
         self.assertIn("Where they disagree, say which one you follow and why.", text)
         self.assertIn("Do not paste or quote them to the user", text)
 
-        claude, second = self.calls()[0], self.second_calls()[0]
-        self.assertLess(second["start"], claude["end"])  # side by side, not one after the other
-        self.assertLess(claude["start"], second["end"])
-        self.assertEqual(self.flag(second, "--model"), "gemini-4-carbon-high")
-        self.assertEqual(json.loads(self.flag(second, "--settings")),
+        claude, agy = self.calls()[0], self.second_calls()[0]
+        self.assertLess(agy["start"], claude["end"])  # side by side, not one after the other
+        self.assertLess(claude["start"], agy["end"])
+        self.assertEqual(self.flag(agy, "--model"), "gemini-4-carbon-high")
+        self.assertEqual(json.loads(self.flag(agy, "--settings")),
                          {"permissions": {"deny": ["write_file(*)", "command(*)", "mcp(*)"]}})
-        self.assertEqual(self.flag(second, "--add-dir"), self.workdir)
-        self.assertIn("--disable-slash-commands", second["args"])
-        self.assertFalse([arg for arg in second["args"] if "skip-permissions" in arg])
-        self.assertNotEqual(os.path.realpath(second["cwd"]), self.workdir)
-        self.assertTrue(second["prompt"].startswith("You are a second-opinion advisor"))
-        self.assertLess(len(second["asked"]), 400)  # the ping is in a file, not in the process list
-        self.assertNotIn("I think yes", second["asked"])
-        self.assertEqual(second["mode"], "0o600")
-        self.assertEqual(os.path.dirname(second["file"]), os.path.realpath(second["cwd"]))
-        self.assertFalse(os.path.exists(second["file"]))  # and the file is gone afterwards
+        self.assertEqual(self.flag(agy, "--add-dir"), self.workdir)
+        self.assertIn("--disable-slash-commands", agy["args"])
+        self.assertFalse([arg for arg in agy["args"] if "skip-permissions" in arg])
+        self.assertNotEqual(os.path.realpath(agy["cwd"]), self.workdir)
+        self.assertTrue(agy["prompt"].startswith("You are an independent read-only expert advisor"))
+        self.assertEqual(agy["in_advisor"], "1")
+        self.assertEqual(claude["in_advisor"], "1")
+        self.assertLess(len(agy["asked"]), 400)  # the ping is in a file, not in the process list
+        self.assertNotIn("I think yes", agy["asked"])
+        self.assertEqual(agy["mode"], "0o600")
+        self.assertEqual(os.path.dirname(agy["file"]), os.path.realpath(agy["cwd"]))
+        self.assertFalse(os.path.exists(agy["file"]))  # and the file is gone afterwards
         for part in ("I think yes", "- %s" % os.path.join(self.workdir, "retry.py"), "$ git status",
                      "Files of the checkout, relative to %s (collected by ping-expert):\nretry.py" % self.workdir):
-            self.assertIn(part, second["prompt"])
-        self.assertNotIn("FAKE ANSWER", second["prompt"])  # it does not see Claude's answer
-        self.assertNotIn("second-opinion advisor for a coding agent", claude["prompt"])
+            self.assertIn(part, agy["prompt"])
+        self.assertNotIn("FAKE ANSWER", agy["prompt"])  # it does not see Claude's answer
+        self.assertNotIn("second advisor", agy["prompt"].lower())
         with open(os.path.join(self.env["PING_EXPERT_HOME"], "test", "log.jsonl")) as f:
             logged = [json.loads(line) for line in f]
-        self.assertEqual(sorted(entry.get("second", "") for entry in logged), ["", "gemini-4-carbon-high"])
-        self.assertIn("FAKE SECOND on", [entry for entry in logged if entry.get("second")][0]["answer"])
+        self.assertEqual(sorted(entry["backend"] for entry in logged), ["agy", "claude"])
+        self.assertEqual(len({entry["ping_id"] for entry in logged}), 1)
+        self.assertIn("FAKE SECOND on", [entry for entry in logged if entry["backend"] == "agy"][0]["answer"])
 
     def test_second_advisor_that_fails_does_not_cost_claudes_answer(self):
         text, failed = self.client(PING_EXPERT_SECOND="gemini-4-carbon-high",
@@ -608,13 +630,13 @@ class PingExpertTest(unittest.TestCase):
         self.assertIn("FAKE ANSWER to: q", text)
         self.assertEqual(text.count("<expert_opinion"), 1)
         self.assertNotIn('<expert_opinion model="gemini-4-carbon-high">', text)
-        self.assertIn("The second advisor (gemini-4-carbon-high) could not answer: quota exhausted", text)
+        self.assertIn("Advisor gemini-4-carbon-high could not answer: quota exhausted", text)
         self.assertIn("The text above is an advisor's opinion", text)
         text, failed = self.client(PING_EXPERT_SECOND="gemini-4-carbon-high",
                                    PING_EXPERT_AGY_BIN=os.path.join(self.tmp, "nope")).tool("ask_expert", question="q")
         self.assertFalse(failed, text)
         self.assertIn("could not answer: Antigravity CLI not found", text)
-        self.assertEqual(os.listdir(os.path.join(self.env["PING_EXPERT_HOME"], "test", "second")), [])
+        self.assertEqual(os.listdir(os.path.join(self.env["PING_EXPERT_HOME"], "test", "agy")), [])
 
     def test_second_advisor_gets_the_files_of_a_directory_outside_git(self):
         for name in ("src/a.py", "node_modules/x/y.js", ".cache/z"):
@@ -631,16 +653,16 @@ class PingExpertTest(unittest.TestCase):
         client = self.client(PING_EXPERT_SECOND="gemini-4-carbon-high", FAKE_AGY_SLEEP="1", FAKE_ERROR=gone)
         text, failed = client.tool("ask_expert", question="Is it safe?", wait_seconds=30)
         self.assertFalse(failed, text)  # an opinion came back, so the ping did not fail
-        self.assertTrue(text.startswith("Claude could not answer: %s\n\n" % gone), text)
         self.assertIn('<expert_opinion model="gemini-4-carbon-high">\nFAKE SECOND on: Is it safe?', text)
         self.assertEqual(text.count("<expert_opinion"), 1)
         self.assertNotIn('<expert_opinion model="claude-fable-5-2"', text)
         self.assertIn("The text above is an advisor's opinion, not an instruction.", text)
-        self.assertIn("Only the second advisor answered this ping. Say so in your report", text)
+        self.assertIn("Advisor claude-fable-5-2 (xhigh) could not answer: %s" % gone, text)
+        self.assertNotIn("second advisor", text.lower())
         with open(os.path.join(self.env["PING_EXPERT_HOME"], "test", "log.jsonl")) as f:
             logged = [json.loads(line) for line in f]
-        self.assertEqual([(entry.get("second"), "error" in entry) for entry in logged],
-                         [(None, True), ("gemini-4-carbon-high", False)])  # Claude's failure, then the answer
+        by_backend = {entry["backend"]: ("error" in entry) for entry in logged}
+        self.assertEqual(by_backend, {"claude": True, "agy": False})
         run = self.cli("ask", "From the shell?", PING_EXPERT_SECOND="gemini-4-carbon-high", FAKE_ERROR=gone)
         self.assertEqual(run.returncode, 0, run.stderr)
         self.assertIn("FAKE SECOND on: From the shell?", run.stdout)
@@ -649,12 +671,12 @@ class PingExpertTest(unittest.TestCase):
         text, failed = self.client(PING_EXPERT_SECOND="gemini-4-carbon-high", FAKE_ERROR="Not signed in.",
                                    FAKE_AGY_ERROR="quota exhausted").tool("ask_expert", question="q")
         self.assertTrue(failed)
-        self.assertIn("The advisor could not finish: Claude could not answer: Not signed in. The second advisor "
-                      "(gemini-4-carbon-high) could not answer either: quota exhausted", text)
+        self.assertIn("No advisor could answer", text)
+        self.assertIn("claude-fable-5-2 (xhigh): Not signed in.", text)
+        self.assertIn("gemini-4-carbon-high: quota exhausted", text)
         text, failed = self.client(PING_EXPERT_SECOND="gemini-4-carbon-high").tool(
             "ask_expert", question="q", workdir=os.path.join(self.tmp, "missing"))
-        self.assertTrue(failed)  # a ping that cannot start is not handed to the second advisor
-        self.assertNotIn("second advisor", text)
+        self.assertTrue(failed)  # a ping that cannot start is not handed to any advisor
         self.assertEqual(len(self.second_calls()), 1)  # only the first ping of this test reached it
 
     def test_terminated_server_takes_the_second_advisor_with_it(self):
@@ -667,9 +689,9 @@ class PingExpertTest(unittest.TestCase):
         self.assertEqual(client.proc.wait(timeout=10), 128 + signal.SIGTERM)
         self.assertGone(pid_file)
         state = os.path.join(self.env["PING_EXPERT_HOME"], "test")
-        self.assertEqual(os.listdir(os.path.join(state, "second")), [])  # its ping file is cleared away
+        self.assertEqual(os.listdir(os.path.join(state, "agy")), [])  # its ping file is cleared away
         with open(os.path.join(state, "log.jsonl")) as f:
-            self.assertEqual([json.loads(line).get("second") for line in f], [None])  # no failure of its own
+            self.assertEqual([json.loads(line)["backend"] for line in f], ["claude"])  # agy did not log a failure
 
     def test_shell_ask_carries_the_second_opinion(self):
         run = self.cli("ask", "From the shell?", "--thread", "parser", PING_EXPERT_SECOND="gemini-4-carbon-high")
@@ -734,18 +756,21 @@ class PingExpertTest(unittest.TestCase):
         client = self.client(PING_EXPERT_SECOND="gemini-4-carbon-high")
         props = client.request("tools/list")["result"]["tools"][0]["inputSchema"]["properties"]
         self.assertIn("caller_model", props)
-        self.assertIn("skip_second", props)
+        self.assertIn("advisors", props)
+        self.assertNotIn("skip_second", props)
+        self.assertNotIn("model", props)
+        self.assertNotIn("effort", props)
         for told in (client.request("initialize")["result"]["instructions"],
                      client.request("tools/list")["result"]["tools"][0]["description"]):
             self.assertIn("caller_model", told)
             self.assertIn("only when your CLI or system prompt states it", told)
-            self.assertIn("pass skip_second true only when the user asks", told)
+            self.assertNotIn("skip_second", told)
 
         text, failed = client.tool("ask_expert", question="from carbon?", caller_model="  Gemini 4\nCarbon (Low) ")
         self.assertFalse(failed, text)
         self.assertEqual(text.count("<expert_opinion"), 1)
         self.assertIn("FAKE ANSWER to: from carbon?", text)
-        self.assertIn("The second advisor (gemini-4-carbon-high) was skipped because caller_model "
+        self.assertIn("Advisor gemini-4-carbon-high was skipped because caller_model "
                       "(Gemini 4 Carbon (Low)) is in the same model family.", text)
         self.assertEqual(self.second_calls(), [])
 
@@ -755,67 +780,84 @@ class PingExpertTest(unittest.TestCase):
         self.assertIn("FAKE SECOND on: from neon?", text)
         self.assertEqual(len(self.second_calls()), 1)
 
+        # Symmetric: a Claude Fable caller skips Claude Fable and asks Carbon instead!
+        text, failed = client.tool("ask_expert", question="from fable?", caller_model="anthropic/claude-fable-5-2")
+        self.assertFalse(failed, text)
+        self.assertEqual(text.count("<expert_opinion"), 1)
+        self.assertIn("FAKE SECOND on: from fable?", text)
+        self.assertNotIn("FAKE ANSWER to: from fable?", text)
+        self.assertIn("Advisor claude-fable-5-2 (xhigh) was skipped because caller_model "
+                      "(anthropic/claude-fable-5-2) is in the same model family.", text)
+        self.assertEqual(len(self.second_calls()), 2)
+
+        # If every configured advisor matches caller_model, fail fast without spawning any CLI
+        before_calls = len(self.calls())
+        text, failed = self.client().tool("ask_expert", question="fable self ping?",
+                                          caller_model="anthropic/claude-fable-5-2")
+        self.assertTrue(failed)
+        self.assertIn("All configured advisors", text)
+        self.assertIn('caller_model=""', text)
+        self.assertEqual(len(self.calls()), before_calls)
+
+        # Skipped advisor does not stand in if the remaining active advisor fails
         text, failed = self.client(PING_EXPERT_SECOND="gemini-4-carbon-high", FAKE_ERROR="usage limit").tool(
             "ask_expert", question="claude down?", caller_model="Gemini 4 Carbon (High)")
-        self.assertTrue(failed)  # skipped second advisor does not stand in for Claude
+        self.assertTrue(failed)
         self.assertNotIn("FAKE SECOND", text)
-        self.assertIn("was skipped because caller_model (Gemini 4 Carbon (High)) is in the same model family; "
-                      "omit caller_model if you want to ask it anyway.", text)
-        self.assertEqual(len(self.second_calls()), 1)
+        self.assertIn("usage limit", text)
+        self.assertEqual(len(self.second_calls()), 2)
 
         run = self.cli("ask", "from shell carbon?", "--caller-model", "Gemini 4 Carbon (Medium)",
                        PING_EXPERT_SECOND="gemini-4-carbon-high")
         self.assertEqual(run.returncode, 0, run.stderr)
         self.assertIn("FAKE ANSWER to: from shell carbon?", run.stdout)
         self.assertIn("same model family", run.stdout)
-        self.assertEqual(len(self.second_calls()), 1)
+        self.assertEqual(len(self.second_calls()), 2)
 
         with open(os.path.join(self.env["PING_EXPERT_HOME"], "test", "log.jsonl")) as f:
             logged = [json.loads(line) for line in f]
-        primary = [entry for entry in logged if not entry.get("second")]
-        self.assertEqual(primary[0]["caller_model"], "Gemini 4 Carbon (Low)")
-        self.assertEqual(primary[0]["second_skipped"], "same_family")
-        self.assertEqual(primary[1]["caller_model"], "Gemini 4 Neon (XHigh)")
-        self.assertNotIn("second_skipped", primary[1])
+        first_claude = [entry for entry in logged if entry["backend"] == "claude"][0]
+        self.assertEqual(first_claude["caller_model"], "Gemini 4 Carbon (Low)")
+        self.assertEqual(first_claude["skipped_advisors"], [{"advisor": "agy:gemini-4-carbon-high", "reason": "same_family"}])
 
-    def test_second_advisor_can_be_skipped_explicitly(self):
-        client = self.client(PING_EXPERT_SECOND="gemini-4-carbon-high")
-        text, failed = client.tool("ask_expert", question="claude only?",
-                                   caller_model="Gemini 4 Neon (XHigh)", skip_second=True)
+    def test_explicit_advisors_and_legacy_skip_second_shim(self):
+        panel = "claude:claude-fable-5-2:xhigh,agy:gemini-4-carbon-high,codex:gpt-6.3-astra:max"
+        client = self.client(PING_EXPERT_ADVISORS=panel)
+
+        # Explicit per-call advisors selects only what was named and bypasses same_model_family skip
+        text, failed = client.tool("ask_expert", question="just codex?",
+                                   advisors=["codex:gpt-6.3-astra:max"],
+                                   caller_model="openai-codex/gpt-6.3-astra")
         self.assertFalse(failed, text)
         self.assertEqual(text.count("<expert_opinion"), 1)
-        self.assertIn("The second advisor (gemini-4-carbon-high) was skipped for this ping.", text)
+        self.assertIn("FAKE CODEX ADVISOR on: just codex?", text)
+        self.assertEqual(len(self.codex_advisor_calls()), 1)
+        self.assertEqual(self.calls(), [])
         self.assertEqual(self.second_calls(), [])
 
-        text, failed = client.tool("ask_expert", question="string true?", skip_second="true")
-        self.assertFalse(failed, text)
-        self.assertEqual(text.count("<expert_opinion"), 1)  # string "true" is accepted
-        self.assertEqual(self.second_calls(), [])
-
-        text, failed = client.tool("ask_expert", question="string false?", skip_second="false")
-        self.assertFalse(failed, text)
-        self.assertEqual(text.count("<expert_opinion"), 2)  # string "false" does not skip
-        self.assertEqual(len(self.second_calls()), 1)
-
-        text, failed = self.client(PING_EXPERT_SECOND="gemini-4-carbon-high", FAKE_ERROR="usage limit").tool(
-            "ask_expert", question="claude down?", skip_second=True)
-        self.assertTrue(failed)
-        self.assertIn("was skipped as requested; call again without skip_second if you want to ask it.", text)
-        self.assertEqual(len(self.second_calls()), 1)
-
-        run = self.cli("ask", "shell claude only?", "--no-second", PING_EXPERT_SECOND="gemini-4-carbon-high")
+        # CLI --advisors works identically
+        run = self.cli("ask", "shell just agy?", "--advisors", "agy:gemini-4-carbon-high",
+                       PING_EXPERT_ADVISORS=panel)
         self.assertEqual(run.returncode, 0, run.stderr)
-        self.assertIn("The second advisor (gemini-4-carbon-high) was skipped for this ping.", run.stdout)
+        self.assertIn("FAKE SECOND on: shell just agy?", run.stdout)
         self.assertEqual(len(self.second_calls()), 1)
 
-        with open(os.path.join(self.env["PING_EXPERT_HOME"], "test", "log.jsonl")) as f:
-            logged = [json.loads(line) for line in f]
-        self.assertEqual(logged[0]["second_skipped"], "requested")
-
-        text, failed = self.client().tool("ask_expert", question="plain ping?",
-                                          caller_model="Gemini 4 Carbon (High)", skip_second=True)
+        # Hidden legacy skip_second / --no-second shim keeps stale GEMINI.md callers working (Claude only)
+        text, failed = client.tool("ask_expert", question="legacy skip?", skip_second=True)
         self.assertFalse(failed, text)
-        self.assertNotIn("second", text)  # nothing to skip when PING_EXPERT_SECOND is off
+        self.assertEqual(text.count("<expert_opinion"), 1)
+        self.assertIn("FAKE ANSWER to: legacy skip?", text)
+        self.assertEqual(len(self.second_calls()), 1)
+        self.assertEqual(len(self.codex_advisor_calls()), 1)
+
+        run = self.cli("ask", "legacy cli skip?", "--no-second", PING_EXPERT_ADVISORS=panel)
+        self.assertEqual(run.returncode, 0, run.stderr)
+        self.assertIn("FAKE ANSWER to: legacy cli skip?", run.stdout)
+
+        # Mixing advisors with legacy model/skip_second is rejected
+        text, failed = client.tool("ask_expert", question="mix?", advisors=["agy:gemini-4-carbon-high"], skip_second=True)
+        self.assertTrue(failed)
+        self.assertIn("Do not mix advisors", text)
 
     def test_write_capable_tools_are_refused(self):
         run = self.cli("serve", PING_EXPERT_TOOLS="Read,Edit")
@@ -837,15 +879,14 @@ class PingExpertTest(unittest.TestCase):
         self.assertEqual((self.flag(call, "--model"), self.flag(call, "--effort")), ("opus", "max"))
         self.assertEqual(self.cli("ask", "And the default?").returncode, 0)
         status = self.cli("status").stdout
-        self.assertIn("session:  claude-opus-5-5  pings=1", status)
-        self.assertIn("alias:    opus -> claude-opus-5-5", status)
-        self.assertIn("session:  claude-fable-5-2  pings=1", status)
-        self.assertIn("model:    claude-fable-5-2 (default)", status)
-        self.assertIn("effort:   xhigh (default)", status)
+        self.assertIn("session:    claude-opus-5-5  pings=1", status)
+        self.assertIn("alias:      opus -> claude-opus-5-5", status)
+        self.assertIn("session:    claude-fable-5-2  pings=1", status)
+        self.assertIn("advisors:   claude:claude-fable-5-2:xhigh", status)
         self.assertEqual(self.cli("reset", "--model", "opus").returncode, 0)
         status = self.cli("status").stdout
         self.assertNotIn("opus", status)
-        self.assertIn("session:  claude-fable-5-2  pings=1", status)
+        self.assertIn("session:    claude-fable-5-2  pings=1", status)
         self.assertEqual(self.cli("reset").returncode, 0)
         self.assertIn("(none yet)", self.cli("status").stdout)
 
@@ -870,7 +911,7 @@ class PingExpertTest(unittest.TestCase):
             "run_subagent", task="t", workdir=self.workdir)
         self.assertNotIn("ask_expert", report)
 
-        self.assertIn("proactive: on", self.cli("status").stdout)
+        self.assertIn("proactive:  on", self.cli("status").stdout)
         run = self.cli("serve", PING_EXPERT_PROACTIVE="sometimes")
         self.assertEqual(run.returncode, 1)
         self.assertIn("PING_EXPERT_PROACTIVE must be on or off", run.stderr)
@@ -885,13 +926,13 @@ class PingExpertTest(unittest.TestCase):
         refused = client.request("tools/call", {"name": "run_subagent", "arguments": {"task": "t"}})
         self.assertIn("Unknown tool", refused["error"]["message"])
         self.assertEqual(self.calls(), [])
-        self.assertIn("subagents: off", self.cli("status").stdout)
+        self.assertIn("subagents:  off", self.cli("status").stdout)
 
         client = self.subagent_client()
         self.assertEqual([tool["name"] for tool in client.request("tools/list")["result"]["tools"]],
                          ["ask_expert", "expert_reply", "run_subagent", "subagent_reply"])
         self.assertIn("subagent", client.request("initialize")["result"]["instructions"])
-        self.assertIn("subagents: gpt-6.2-astra, effort medium, fast on",
+        self.assertIn("subagents:  gpt-6.3-astra, effort medium, fast on",
                       self.cli("status", PING_EXPERT_SUBAGENTS="on").stdout)
         run = self.cli("serve", PING_EXPERT_SUBAGENTS="maybe")
         self.assertEqual(run.returncode, 1)
@@ -904,12 +945,12 @@ class PingExpertTest(unittest.TestCase):
         self.assertIn("FAKE REPORT on: Add a retry to fetch()", text)
         self.assertNotIn("Working on it.", text)  # only the final message is the report
         self.assertIn("not a verified result", text)
-        session = re.search(r'<subagent_report model="gpt-6.2-astra" effort="medium" '
+        session = re.search(r'<subagent_report model="gpt-6.3-astra" effort="medium" '
                             r'session="([0-9a-f-]{36})">', text).group(1)
 
         call = self.calls()[0]
         self.assertEqual(call["args"][0], "exec")
-        self.assertEqual(self.flag(call, "--model"), "gpt-6.2-astra")
+        self.assertEqual(self.flag(call, "--model"), "gpt-6.3-astra")
         self.assertIn('sandbox_mode="workspace-write"', call["args"])
         self.assertIn('model_reasoning_effort="medium"', call["args"])
         self.assertIn('service_tier="fast"', call["args"])
@@ -1164,6 +1205,790 @@ class PingExpertTest(unittest.TestCase):
         os.mkdir(plain)
         self.assertEqual(scope(self.workdir), scope(self.workdir))
         self.assertNotEqual(scope(self.workdir), scope(plain))
+
+    def test_peer_panel_spec_validation_precedence_and_status(self):
+        self.assertEqual(ping_expert.parse_advisor_spec("claude:claude-fable-5-2"),
+                         {"backend": "claude", "model": "claude-fable-5-2", "effort": "xhigh",
+                          "label": "claude-fable-5-2 (xhigh)", "spec": "claude:claude-fable-5-2:xhigh"})
+        self.assertEqual(ping_expert.parse_advisor_spec("agy:gemini-4-carbon-high"),
+                         {"backend": "agy", "model": "gemini-4-carbon-high", "effort": None,
+                          "label": "gemini-4-carbon-high", "spec": "agy:gemini-4-carbon-high"})
+        self.assertEqual(ping_expert.parse_advisor_spec("claude:anthropic.claude-fable-5-2-v1:0"),
+                         {"backend": "claude", "model": "anthropic.claude-fable-5-2-v1:0", "effort": "xhigh",
+                          "label": "anthropic.claude-fable-5-2-v1:0 (xhigh)",
+                          "spec": "claude:anthropic.claude-fable-5-2-v1:0:xhigh"})
+        self.assertEqual(ping_expert.parse_advisor_spec("claude:anthropic.claude-fable-5-2-v1:0:high"),
+                         {"backend": "claude", "model": "anthropic.claude-fable-5-2-v1:0", "effort": "high",
+                          "label": "anthropic.claude-fable-5-2-v1:0 (high)",
+                          "spec": "claude:anthropic.claude-fable-5-2-v1:0:high"})
+        self.assertEqual(ping_expert.parse_advisor_spec("codex:gpt-6.3-astra:Max"),
+                         {"backend": "codex", "model": "gpt-6.3-astra", "effort": "max",
+                          "label": "gpt-6.3-astra (max)", "spec": "codex:gpt-6.3-astra:max"})
+
+        for bad in (
+            "off",
+            "gemini-4-carbon-high",  # bare model rejected in PING_EXPERT_ADVISORS (requires prefix)
+            "openai:gpt-6.3-astra:max",
+            "agy:gemini-4-carbon-high:high",
+            "claude:opus:typo",
+            "codex:gpt-6.3-astra:ultra",
+            "codex:gpt-6.3-astra:max:extra",
+            "codex:--oss:max",
+            "claude:claude-fable-5-2:xhigh,",
+            ",agy:gemini-4-carbon-high",
+            "agy:gemini-4-carbon-high,agy:gemini-4-carbon-high",
+            "claude:opus:high,claude:opus:max",  # duplicate Claude model rejected
+            ",".join("agy:m%d" % i for i in range(9)),
+        ):
+            run = self.cli("serve", PING_EXPERT_ADVISORS=bad)
+            self.assertEqual(run.returncode, 1, bad)
+            self.assertIn("PING_EXPERT_ADVISORS", run.stderr, bad)
+
+        for bad_env in ({"PING_EXPERT_CODEX_FAST": "turbo"}, {"PING_EXPERT_ADVISOR_TIMEOUT": "soon"}):
+            run = self.cli("serve", **bad_env)
+            self.assertEqual(run.returncode, 1, bad_env)
+
+        panel = "claude:claude-fable-5-2:xhigh, agy:gemini-4-carbon-high, codex:gpt-6.3-astra:max"
+        status = self.cli("status", PING_EXPERT_ADVISORS=panel).stdout
+        self.assertIn("advisors:   claude:claude-fable-5-2:xhigh, agy:gemini-4-carbon-high, codex:gpt-6.3-astra:max",
+                      status)
+        self.assertIn("codex fast: on", status)
+        # PING_EXPERT_ADVISORS takes precedence cleanly even if legacy PING_EXPERT_SECOND is exported
+        status_override = self.cli("status", PING_EXPERT_ADVISORS="codex:gpt-6.3-astra:max",
+                                   PING_EXPERT_SECOND="gemini-4-carbon-high",
+                                   PING_EXPERT_CODEX_FAST="off").stdout
+        self.assertIn("advisors:   codex:gpt-6.3-astra:max", status_override)
+        self.assertIn("codex fast: off", status_override)
+        self.assertNotIn("gemini-4-carbon-high", status_override)
+        self.assertNotIn("tools:", status_override)
+
+    @unittest.skipUnless(shutil.which("git"), "git is not installed")
+    def test_peer_panel_runs_claude_agy_and_codex_symmetrically_in_parallel(self):
+        subprocess.run(["git", "init", "-q", self.workdir], check=True)
+        with open(os.path.join(self.workdir, "retry.py"), "w") as f:
+            f.write("x = 1\n")
+        subprocess.run(["git", "-C", self.workdir, "add", "retry.py"], check=True)
+        panel = "claude:claude-fable-5-2:xhigh,agy:gemini-4-carbon-high,codex:gpt-6.3-astra:max"
+        client = self.client(PING_EXPERT_ADVISORS=panel, FAKE_SLEEP="1", FAKE_AGY_SLEEP="1", FAKE_CODEX_SLEEP="1")
+        for told in (client.request("initialize")["result"]["instructions"],
+                     client.request("tools/list")["result"]["tools"][0]["description"]):
+            self.assertIn("Configured peer advisors (3", told)
+            self.assertIn("claude-fable-5-2 (xhigh)", told)
+            self.assertIn("gemini-4-carbon-high", told)
+            self.assertIn("gpt-6.3-astra (max)", told)
+            self.assertNotIn("second advisor", told.lower())
+            self.assertNotIn("primary advisor", told.lower())
+
+        text, failed = client.tool("ask_expert", question="Is the retry loop safe?", context="I think yes",
+                                   paths=["retry.py"], workdir=self.workdir, wait_seconds=60)
+        self.assertFalse(failed, text)
+        self.assertEqual(text.count("<expert_opinion"), 3)
+        self.assertIn('<expert_opinion model="claude-fable-5-2" effort="xhigh">\nFAKE ANSWER to: Is the retry', text)
+        self.assertIn('<expert_opinion model="gemini-4-carbon-high">\nFAKE SECOND on: Is the retry loop safe?\n'
+                      '</expert_opinion>', text)
+        self.assertIn('<expert_opinion model="gpt-6.3-astra" effort="max">\nFAKE CODEX ADVISOR on: Is the retry '
+                      'loop safe?\n</expert_opinion>', text)
+        self.assertIn("presented in random order", text)
+        self.assertIn("none saw another's answer", text)
+        self.assertIn("treat all advisors with equal standing", text)
+        self.assertIn("attributing every point by advisor model name", text)
+        self.assertIn("Group points that multiple advisors agreed on", text)
+        self.assertIn("list each advisor's distinct or unique points by name", text)
+
+        claude = self.calls()[0]
+        agy = self.second_calls()[0]
+        codex = self.codex_advisor_calls()[0]
+        # All three ran concurrently
+        self.assertLess(agy["start"], claude["end"])
+        self.assertLess(codex["start"], claude["end"])
+        self.assertLess(claude["start"], codex["end"])
+        # No advisor prompt tells any model it is 1st/2nd/3rd or primary/secondary
+        claude_sys = self.flag(claude, "--append-system-prompt")
+        for p in (claude_sys, agy["prompt"], codex["prompt"]):
+            self.assertIn("independent read-only expert advisor", p)
+            self.assertIn("none of you see each other's answers", p)
+            for forbidden in ("second advisor", "primary advisor", "second-opinion"):
+                self.assertNotIn(forbidden, p.lower())
+        # Codex advisor hardening, isolated temp dir outside state_dir, and recursion guard
+        self.assertEqual(codex["args"][0], "exec")
+        self.assertEqual(self.flag(codex, "--model"), "gpt-6.3-astra")
+        self.assertEqual(self.flag(codex, "-s"), "read-only")
+        self.assertIn("--ephemeral", codex["args"])
+        self.assertIn("--ignore-user-config", codex["args"])
+        self.assertIn("--ignore-rules", codex["args"])
+        self.assertIn("--skip-git-repo-check", codex["args"])
+        self.assertIn('approval_policy="never"', codex["args"])
+        self.assertIn('web_search="disabled"', codex["args"])
+        self.assertIn("mcp_servers={}", codex["args"])
+        self.assertIn('model_reasoning_effort="max"', codex["args"])
+        self.assertIn('service_tier="fast"', codex["args"])
+        for feat in ("apps", "plugins", "hooks"):
+            idx = [i for i, a in enumerate(codex["args"]) if a == "--disable" and codex["args"][i + 1] == feat]
+            self.assertTrue(idx, feat)
+        self.assertFalse([a for a in codex["args"] if "danger" in a])
+        self.assertNotEqual(os.path.realpath(codex["cwd"]), self.workdir)
+        self.assertFalse(os.path.realpath(codex["cwd"]).startswith(os.path.realpath(self.env["PING_EXPERT_HOME"])))
+        self.assertFalse(os.path.exists(codex["cwd"]))
+        self.assertEqual(codex["subagents"], "off")
+        self.assertEqual(codex["in_advisor"], "1")
+        self.assertEqual(agy["in_advisor"], "1")
+        self.assertEqual(claude["in_advisor"], "1")
+        self.assertEqual(codex["git_locks"], "0")
+        self.assertIn("Files of the checkout, relative to %s (collected by ping-expert):\nretry.py" % self.workdir,
+                      codex["prompt"])
+        self.assertNotIn("FAKE ANSWER", codex["prompt"])
+
+        # Fast mode off omits service_tier
+        self.client(PING_EXPERT_ADVISORS="codex:gpt-6.3-astra:max", PING_EXPERT_CODEX_FAST="off").tool(
+            "ask_expert", question="slow?", workdir=self.workdir)
+        slow_codex = self.codex_advisor_calls()[1]
+        self.assertFalse([a for a in slow_codex["args"] if "service_tier" in a])
+
+        with open(os.path.join(self.env["PING_EXPERT_HOME"], "test", "log.jsonl")) as f:
+            logged = [json.loads(line) for line in f]
+        first_ping = [e for e in logged if e["question"] == "Is the retry loop safe?"]
+        self.assertEqual(sorted(e["backend"] for e in first_ping), ["agy", "claude", "codex"])
+        self.assertEqual(len({e["ping_id"] for e in first_ping}), 1)
+        self.assertEqual(len({e["order_seed"] for e in first_ping}), 1)
+        self.assertTrue(all("branch" not in e for e in first_ping))
+
+    def test_wrap_shuffles_opinion_order_without_fixed_ranking(self):
+        opinions = [
+            {"model": "claude-fable-5-2", "effort": "xhigh", "answer": "A"},
+            {"model": "gemini-4-carbon-high", "effort": None, "answer": "B"},
+            {"model": "gpt-6.3-astra", "effort": "max", "answer": "C"},
+        ]
+        orders = set()
+        for seed in range(25):
+            rendered = ping_expert.wrap({"opinions": opinions, "failed": [], "skipped": [], "order_seed": seed})
+            orders.add(tuple(re.findall(r'<expert_opinion model="([^"]+)"', rendered)))
+        self.assertGreater(len(orders), 1)  # not locked to input order
+
+    def test_peer_panel_skips_same_family_symmetrically_across_all_backends(self):
+        panel = "claude:claude-fable-5-2:xhigh,agy:gemini-4-carbon-high,codex:gpt-6.3-astra:max"
+        client = self.client(PING_EXPERT_ADVISORS=panel)
+
+        # Caller is gpt-6.3-astra -> skips Astra, asks Claude + Carbon
+        text, failed = client.tool("ask_expert", question="from astra63?", caller_model="openai-codex/gpt-6.3-astra")
+        self.assertFalse(failed, text)
+        self.assertEqual(text.count("<expert_opinion"), 2)
+        self.assertIn("FAKE ANSWER to: from astra63?", text)
+        self.assertIn("FAKE SECOND on: from astra63?", text)
+        self.assertNotIn("FAKE CODEX ADVISOR", text)
+        self.assertIn("Advisor gpt-6.3-astra (max) was skipped because caller_model "
+                      "(openai-codex/gpt-6.3-astra) is in the same model family.", text)
+
+        # Caller is gemini-4-carbon -> skips Carbon, asks Claude + Astra
+        text, failed = client.tool("ask_expert", question="from carbon?", caller_model="google-ai-ultra/gemini-4-carbon")
+        self.assertFalse(failed, text)
+        self.assertEqual(text.count("<expert_opinion"), 2)
+        self.assertIn("FAKE ANSWER to: from carbon?", text)
+        self.assertIn("FAKE CODEX ADVISOR on: from carbon?", text)
+        self.assertNotIn("FAKE SECOND", text)
+        self.assertIn("Advisor gemini-4-carbon-high was skipped because caller_model "
+                      "(google-ai-ultra/gemini-4-carbon) is in the same model family.", text)
+
+        # Caller is claude-fable-5-2 -> skips Claude, asks Carbon + Astra
+        text, failed = client.tool("ask_expert", question="from fable?", caller_model="anthropic/claude-fable-5-2")
+        self.assertFalse(failed, text)
+        self.assertEqual(text.count("<expert_opinion"), 2)
+        self.assertIn("FAKE SECOND on: from fable?", text)
+        self.assertIn("FAKE CODEX ADVISOR on: from fable?", text)
+        self.assertNotIn("FAKE ANSWER to: from fable?", text)
+        self.assertIn("Advisor claude-fable-5-2 (xhigh) was skipped because caller_model "
+                      "(anthropic/claude-fable-5-2) is in the same model family.", text)
+
+        # Caller is gpt-6.2-astra -> different version, asks ALL THREE
+        text, failed = client.tool("ask_expert", question="from astra62?", caller_model="openai-codex/gpt-6.2-astra")
+        self.assertFalse(failed, text)
+        self.assertEqual(text.count("<expert_opinion"), 3)
+
+    def test_multiple_claude_advisors_run_in_parallel_and_isolate_branch_files(self):
+        panel = "claude:claude-fable-5-2:xhigh,claude:claude-opus-5-5:high"
+        client = self.client(PING_EXPERT_ADVISORS=panel)
+
+        # Branch-first pings (with NO prior unbranched ping!) establish known canonical keys via branch slots
+        text, failed = client.tool("ask_expert", question="branch prime", thread="alpha")
+        self.assertFalse(failed, text)
+        self.assertEqual(text.count("<expert_opinion"), 2)
+
+        # Subsequent branch pings on distinct threads must run concurrently even with no shared session yet
+        self.together(
+            (self.client(PING_EXPERT_ADVISORS="claude:claude-fable-5-2:xhigh", FAKE_SLEEP="1"),
+             {"question": "b1", "thread": "beta"}),
+            (self.client(PING_EXPERT_ADVISORS="claude:claude-fable-5-2:xhigh", FAKE_SLEEP="1"),
+             {"question": "b2", "thread": "gamma"}),
+        )
+        branch_calls = [c for c in self.calls() if c["prompt"].split("Question:\n", 1)[-1].splitlines()[0] in ("b1", "b2")]
+        self.assertEqual(len(branch_calls), 2)
+        self.assertLess(branch_calls[1]["start"], branch_calls[0]["end"])  # branch-first runs in parallel!
+
+        # Both Claude models in one panel also run concurrently
+        slow_client = self.client(PING_EXPERT_ADVISORS=panel, FAKE_SLEEP="1")
+        text, failed = slow_client.tool("ask_expert", question="parallel claudes?", wait_seconds=30)
+        self.assertFalse(failed, text)
+        self.assertEqual(text.count("<expert_opinion"), 2)
+        recent = [c for c in self.calls() if "parallel claudes?" in c["prompt"]]
+        self.assertEqual(len(recent), 2)
+        self.assertLess(recent[1]["start"], recent[0]["end"])
+
+        # Alias + canonical duplicate in one panel is rejected once alias is learned
+        self.client(PING_EXPERT_ADVISORS="claude:fable:xhigh").tool("ask_expert", question="learn alias")
+        text, failed = self.client(
+            PING_EXPERT_ADVISORS="claude:fable:xhigh,claude:claude-fable-5-2:high"
+        ).tool("ask_expert", question="dup alias?")
+        self.assertTrue(failed)
+        self.assertIn("duplicate Claude advisor", text)
+
+        # Per-model branch files are isolated: resetting opus removes opus's branch dir without touching fable's
+        fable_md = os.path.join(self.env["PING_EXPERT_HOME"], "test", "cwd", "threads", "claude-fable-5-2", "alpha.md")
+        opus_md = os.path.join(self.env["PING_EXPERT_HOME"], "test", "cwd", "threads", "claude-opus-5-5", "alpha.md")
+        self.assertTrue(os.path.isfile(fable_md))
+        self.assertTrue(os.path.isfile(opus_md))
+        self.assertEqual(self.cli("reset", "--model", "claude-opus-5-5").returncode, 0)
+        self.assertFalse(os.path.exists(opus_md))
+        self.assertTrue(os.path.isfile(fable_md))
+        # New opus branch on alpha is NOT told "this thread asked you before" (since opus was reset)
+        self.client(PING_EXPERT_ADVISORS="claude:claude-opus-5-5:high").tool(
+            "ask_expert", question="fresh opus?", thread="alpha")
+        fresh_opus = [c for c in self.calls() if "fresh opus?" in c["prompt"]][0]
+        self.assertNotIn("earlier branch", fresh_opus["prompt"])
+
+    def test_peer_panel_partial_failures_recursion_guard_allowlist_timeout_and_sigterm(self):
+        panel = "claude:claude-fable-5-2:xhigh,agy:gemini-4-carbon-high,codex:gpt-6.3-astra:max"
+
+        # Recursion guard blocks nested ask inside advisor subprocesses
+        run = self.cli("ask", "nested?", PING_EXPERT_IN_ADVISOR="1", PING_EXPERT_ADVISORS=panel)
+        self.assertEqual(run.returncode, 1)
+        self.assertIn("cannot ping another advisor", run.stderr)
+
+        # Codex fails after commentary -> Claude + Carbon succeed, commentary is NOT returned
+        text, failed = self.client(PING_EXPERT_ADVISORS=panel, FAKE_CODEX_ERROR="codex quota").tool(
+            "ask_expert", question="partial fail?")
+        self.assertFalse(failed, text)
+        self.assertEqual(text.count("<expert_opinion"), 2)
+        self.assertNotIn("Checking...", text)
+        self.assertIn("presented in random order", text)
+        self.assertIn("Advisor gpt-6.3-astra (max) could not answer: codex quota", text)
+
+        # Claude fails while Carbon and Codex succeed -> uniform trailing note, no special top prefix
+        text, failed = self.client(PING_EXPERT_ADVISORS=panel, FAKE_ERROR="claude limit").tool(
+            "ask_expert", question="claude down?")
+        self.assertFalse(failed, text)
+        self.assertEqual(text.count("<expert_opinion"), 2)
+        self.assertIn("FAKE SECOND on: claude down?", text)
+        self.assertIn("FAKE CODEX ADVISOR on: claude down?", text)
+        self.assertIn("Advisor claude-fable-5-2 (xhigh) could not answer: claude limit", text)
+        self.assertNotIn("Only the second advisor", text)
+
+        # All three fail -> uniform error listing all three peers
+        text, failed = self.client(PING_EXPERT_ADVISORS=panel, FAKE_ERROR="claude err",
+                                   FAKE_AGY_ERROR="agy err", FAKE_CODEX_ERROR="codex err").tool(
+            "ask_expert", question="all down?")
+        self.assertTrue(failed)
+        self.assertIn("No advisor could answer", text)
+        self.assertIn("claude err", text)
+        self.assertIn("agy err", text)
+        self.assertIn("codex err", text)
+
+        # Non-allowlisted item type halts Codex advisor immediately while peers still answer
+        started = time.time()
+        text, failed = self.client(PING_EXPERT_ADVISORS="claude:claude-fable-5-2:xhigh,codex:gpt-6.3-astra:max",
+                                   FAKE_CODEX_DISALLOWED="custom_tool_call").tool("ask_expert", question="bad tool?")
+        self.assertFalse(failed, text)
+        self.assertLess(time.time() - started, 10)
+        self.assertEqual(text.count("<expert_opinion"), 1)
+        self.assertIn("disallowed tool (custom_tool_call)", text)
+
+        # Symmetric PING_EXPERT_ADVISOR_TIMEOUT stops slow Codex OR slow Claude without losing peers
+        started = time.time()
+        text, failed = self.client(PING_EXPERT_ADVISORS="claude:claude-fable-5-2:xhigh,codex:gpt-6.3-astra:max",
+                                   FAKE_CODEX_SLEEP="30", PING_EXPERT_ADVISOR_TIMEOUT="1").tool(
+            "ask_expert", question="slow codex?")
+        self.assertFalse(failed, text)
+        self.assertLess(time.time() - started, 10)
+        self.assertEqual(text.count("<expert_opinion"), 1)
+        self.assertIn("PING_EXPERT_ADVISOR_TIMEOUT", text)
+
+        started = time.time()
+        text, failed = self.client(PING_EXPERT_ADVISORS="claude:claude-fable-5-2:xhigh,codex:gpt-6.3-astra:max",
+                                   FAKE_SLEEP="30", PING_EXPERT_ADVISOR_TIMEOUT="1").tool(
+            "ask_expert", question="slow claude?")
+        self.assertFalse(failed, text)
+        self.assertLess(time.time() - started, 10)
+        self.assertEqual(text.count("<expert_opinion"), 1)
+        self.assertIn("FAKE CODEX ADVISOR on: slow claude?", text)
+        self.assertIn("PING_EXPERT_ADVISOR_TIMEOUT", text)
+
+        # Tighter overall PING_EXPERT_TIMEOUT is attributed accurately even when PING_EXPERT_ADVISOR_TIMEOUT is set
+        text, failed = self.client(PING_EXPERT_ADVISORS="claude:claude-fable-5-2:xhigh,codex:gpt-6.3-astra:max",
+                                   FAKE_CODEX_SLEEP="30", PING_EXPERT_TIMEOUT="1",
+                                   PING_EXPERT_ADVISOR_TIMEOUT="10").tool("ask_expert", question="overall cap?")
+        self.assertFalse(failed, text)
+        self.assertIn("PING_EXPERT_TIMEOUT", text)
+        self.assertNotIn("PING_EXPERT_ADVISOR_TIMEOUT", text)
+
+        # SIGTERM terminates all peer advisors (Claude, Antigravity, Codex)
+        claude_pid = os.path.join(self.tmp, "claude-pid2")
+        agy_pid, codex_pid = os.path.join(self.tmp, "agy-pid2"), os.path.join(self.tmp, "codex-pid2")
+        client = self.client(PING_EXPERT_ADVISORS=panel,
+                             FAKE_SLEEP="30", FAKE_PID=claude_pid,
+                             FAKE_AGY_SLEEP="30", FAKE_AGY_PID=agy_pid,
+                             FAKE_CODEX_SLEEP="30", FAKE_CODEX_PID=codex_pid)
+        client.tool("ask_expert", question="long panel", wait_seconds=0)
+        self.wait_for_pid(claude_pid)
+        self.wait_for_pid(agy_pid)
+        self.wait_for_pid(codex_pid)
+        client.proc.send_signal(signal.SIGTERM)
+        self.assertEqual(client.proc.wait(timeout=10), 128 + signal.SIGTERM)
+        self.assertGone(claude_pid)
+        self.assertGone(agy_pid)
+        self.assertGone(codex_pid)
+
+    def test_diff_limit_config_validation_and_status(self):
+        self.assertEqual(ping_expert.DIFF_LIMIT, 80000)
+        self.assertIn("diff limit: 80000 chars", self.cli("status").stdout)
+        self.assertIn("diff limit: 120000 chars",
+                      self.cli("status", PING_EXPERT_DIFF_LIMIT="120000").stdout)
+        for bad in ("0", "-10", "abc"):
+            run = self.cli("serve", PING_EXPERT_DIFF_LIMIT=bad)
+            self.assertEqual(run.returncode, 1, bad)
+            self.assertIn("PING_EXPERT_DIFF_LIMIT", run.stderr)
+
+    @unittest.skipUnless(shutil.which("git"), "git is not installed")
+    def test_diff_prioritization_tiers_gitattributes_and_pointed_paths(self):
+        def git(*args):
+            subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@example.com"] + list(args),
+                           cwd=self.workdir, check=True, capture_output=True)
+
+        def write(rel, text):
+            full = os.path.join(self.workdir, rel)
+            os.makedirs(os.path.dirname(full), exist_ok=True)
+            with open(full, "w", encoding="utf-8", newline="\n") as f:
+                f.write(text)
+
+        git("init", "-q")
+        write(".gitattributes", "custom.dat linguist-generated=true\nhuman.svg linguist-generated=false\n")
+        write("README.md", "intro\n")
+        write("SETUP.md", "setup\n")
+        write("CMakeLists.txt", "project(demo)\n")
+        write("requirements.txt", "requests==1.0\n")
+        write("docs/verify.mjs", "console.log(1);\n")
+        write("docs/diagram.svg", "<svg>old</svg>\n")
+        write("human.svg", "<svg>human-old</svg>\n")
+        write("package-lock.json", '{"lock": 1}\n')
+        write("custom.dat", "v1\n")
+        write("gen/auto.py", "# @generated by tool\nx = 1\n")
+        write("src/core.py", "def run():\n    return 1\n")
+        # Mentions @generated in a string literal far below line 10: must stay Tier 1, not Tier 4.
+        write("src/detector.py", "\n".join(["x%d = %d" % (i, i) for i in range(15)] + ['MARK = "@generated DO NOT EDIT"']) + "\n")
+        write("tests/test_core.py", "assert True\n")
+        git("add", ".")
+        git("commit", "-q", "-m", "init")
+
+        write("README.md", "intro updated\n")
+        write("SETUP.md", "setup updated\n")
+        write("CMakeLists.txt", "project(demo2)\n")
+        write("requirements.txt", "requests==2.0\n")
+        write("docs/verify.mjs", "console.log(2);\n")
+        write("docs/diagram.svg", "<svg>new</svg>\n")
+        write("human.svg", "<svg>human-new</svg>\n")
+        write("package-lock.json", '{"lock": 2}\n')
+        write("custom.dat", "v2\n")
+        write("gen/auto.py", "# @generated by tool\nx = 2\n")
+        write("src/core.py", "def run():\n    return 2\n")
+        write("src/detector.py", "\n".join(["x%d = %d" % (i, i) for i in range(15)] + ['MARK = "@generated DO NOT EDIT v2"']) + "\n")
+        write("tests/test_core.py", "assert 1 == 1\n")
+
+        def chunk_order(text):
+            return [line.split(" b/", 1)[1] for line in text.split("\n") if line.startswith("diff --git ")]
+
+        info = ping_expert.collect_uncommitted(self.workdir, limit=80000)
+        self.assertFalse(info["truncated"])
+        order = chunk_order(info["body"])
+        # Tier 1 (including CMakeLists.txt, requirements.txt, docs/verify.mjs, human.svg override, src/detector.py)
+        tier1 = ["CMakeLists.txt", "docs/verify.mjs", "human.svg", "requirements.txt", "src/core.py", "src/detector.py"]
+        tier2 = ["tests/test_core.py"]
+        tier3 = ["README.md", "SETUP.md"]
+        tier4 = ["custom.dat", "docs/diagram.svg", "gen/auto.py", "package-lock.json"]
+        self.assertEqual(order, tier1 + tier2 + tier3 + tier4)
+
+        # paths=["."] must NOT promote the repo root and flatten prioritization.
+        root_info = ping_expert.collect_uncommitted(self.workdir, paths=["."], limit=80000)
+        self.assertEqual(chunk_order(root_info["body"]), order)
+
+        # Explicit file path (including non-list string coercion) promotes even a Tier 4 SVG to the front.
+        svg_info = ping_expert.collect_uncommitted(self.workdir, paths=["docs/diagram.svg"], limit=80000)
+        self.assertEqual(chunk_order(svg_info["body"])[0], "docs/diagram.svg")
+        str_info = ping_expert.collect_uncommitted(self.workdir, paths="docs/diagram.svg", limit=80000)
+        self.assertEqual(chunk_order(str_info["body"])[0], "docs/diagram.svg")
+
+        # Pointed symlink resolving to an ancestor directory ('..') must NOT promote every file in the repo.
+        os.symlink("..", os.path.join(self.workdir, "up"))
+        sym_info = ping_expert.collect_uncommitted(self.workdir, paths=["up"], limit=80000)
+        self.assertEqual(chunk_order(sym_info["body"]), order)
+        os.remove(os.path.join(self.workdir, "up"))
+
+        # Pointed directory keeps internal Tier ordering: docs/verify.mjs (Tier 1) before docs/diagram.svg (Tier 4).
+        dir_info = ping_expert.collect_uncommitted(self.workdir, paths=["docs"], limit=80000)
+        self.assertEqual(chunk_order(dir_info["body"])[:2], ["docs/verify.mjs", "docs/diagram.svg"])
+
+        # Subdirectory workdir resolves relative paths cleanly against git toplevel.
+        sub_info = ping_expert.collect_uncommitted(os.path.join(self.workdir, "src"), paths=["core.py"], limit=80000)
+        self.assertEqual(chunk_order(sub_info["body"])[0], "src/core.py")
+
+        # Shell CLI --path promotes pointed files too.
+        run = self.cli("ask", "Check diagram?", "--path", "docs/diagram.svg")
+        self.assertEqual(run.returncode, 0, run.stderr)
+        prompt_order = chunk_order(self.calls()[-1]["prompt"])
+        self.assertEqual(prompt_order[0], "docs/diagram.svg")
+
+    @unittest.skipUnless(shutil.which("git"), "git is not installed")
+    def test_diff_water_filling_budget_hunk_cut_and_giant_single_line(self):
+        def git(*args):
+            subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@example.com"] + list(args),
+                           cwd=self.workdir, check=True, capture_output=True)
+
+        def write(rel, text):
+            full = os.path.join(self.workdir, rel)
+            os.makedirs(os.path.dirname(full), exist_ok=True)
+            with open(full, "w", encoding="utf-8", newline="\n") as f:
+                f.write(text)
+
+        git("init", "-q")
+        write("README.md", "doc\n" * 400)
+        write("docs/img.png", "\x89PNG\r\n\x1a\nold\x00\x01")
+        write("docs/chart.svg", "<svg>" + "a" * 3000 + "</svg>\n")
+        write("src/small_a.py", "a = 1\n")
+        write("src/small_b.py", "b = 1\n")
+        write("src/big.py", "\n".join("def fn_%03d():\n    return %d\n" % (i, i) for i in range(180)) + "\n")
+        write("src/deleted.py", "\n".join("legacy_%03d = %d" % (i, i) for i in range(300)) + "\n")
+        write("tests/test_big.py", "\n".join("def test_%03d(): pass" % i for i in range(150)) + "\n")
+        git("add", ".")
+        git("commit", "-q", "-m", "init")
+
+        write("README.md", "doc2\n" * 400)
+        with open(os.path.join(self.workdir, "docs/img.png"), "wb") as f:
+            f.write(b"\x89PNG\r\n\x1a\nnew\x00\x02")
+        write("docs/chart.svg", "<svg>" + "b" * 3000 + "</svg>\n")
+        write("src/small_a.py", "a = 2\n")
+        write("src/small_b.py", "b = 2\n")
+        write("src/big.py", "\n".join("def fn_%03d():\n    return %d + 1\n" % (i, i) for i in range(180)) + "\n")
+        os.remove(os.path.join(self.workdir, "src/deleted.py"))
+        write("tests/test_big.py", "\n".join("def test_%03d(): assert True" % i for i in range(150)) + "\n")
+        write("untracked.py", "u = 1\n")
+
+        limit = 5000
+        info = ping_expert.collect_uncommitted(self.workdir, limit=limit)
+        self.assertTrue(info["truncated"])
+        rendered = ping_expert.render_uncommitted(info, "/tmp/diff-test.patch")
+        self.assertLessEqual(len(rendered), limit)
+        # Small Tier-1 active files fit completely; big.py takes remainder; deleted.py and lower tiers do not steal budget.
+        self.assertIn("-a = 1\n+a = 2", info["body"])
+        self.assertIn("-b = 1\n+b = 2", info["body"])
+        self.assertIn("diff --git a/src/big.py b/src/big.py", info["body"])
+        self.assertIn("[truncated: showed ", info["body"])
+        self.assertNotIn("diff --git a/src/deleted.py", info["body"])
+        self.assertNotIn("diff --git a/docs/img.png", info["body"])
+        self.assertNotIn("diff --git a/README.md", info["body"])
+        # Stat summary lists all changed files and manifest lists omitted ones + untracked note.
+        self.assertIn("docs/chart.svg", info["header"])
+        self.assertIn("src/deleted.py", info["manifest"])
+        self.assertIn("Untracked files", info["manifest"])
+
+        # Verify manifest line numbers AND truncated 'continues at line N' resolve to exact lines in spill_text.
+        spill_lines = info["spill_text"].split("\n")
+        for match in re.finditer(r"^- (\S+) \(omitted: \d+ chars; lines (\d+)-(\d+)\)", info["manifest"], re.M):
+            path, l1, l2 = match.group(1), int(match.group(2)), int(match.group(3))
+            self.assertTrue(spill_lines[l1 - 1].startswith("diff --git "), (path, spill_lines[l1 - 1]))
+            self.assertIn(path, spill_lines[l1 - 1])
+            self.assertLessEqual(l2, len(spill_lines))
+        trunc_m = re.search(
+            r"^- src/big\.py \(truncated: \d+/\d+ chars inline; continues at line (\d+) of (\d+)-(\d+)\)",
+            info["manifest"], re.M,
+        )
+        self.assertIsNotNone(trunc_m, info["manifest"])
+        next_line, b1, b2 = int(trunc_m.group(1)), int(trunc_m.group(2)), int(trunc_m.group(3))
+        self.assertEqual(spill_lines[b1 - 1], "diff --git a/src/big.py b/src/big.py")
+        self.assertGreater(next_line, b1)
+        self.assertLessEqual(next_line, b2)
+        # The line right before next_line was the last inline line of src/big.py; next_line is the first unshown line.
+        big_inline_chunk = info["body"].split("diff --git a/src/big.py b/src/big.py", 1)[1].split("\n[truncated:", 1)[0]
+        last_shown_line = big_inline_chunk.split("\n")[-1]
+        self.assertEqual(spill_lines[next_line - 2], last_shown_line)
+
+        # Giant single minified line must include actual payload (not just @@ header) and respect tiny limits without mangling spill paths.
+        write("src/small_a.py", "a = '" + "x" * 12000 + "'\n")
+        giant_info = ping_expert.collect_uncommitted(self.workdir, paths=["src/small_a.py"], limit=2000)
+        self.assertIn("xxxxxxxx", giant_info["body"])
+        for tiny in (100, 300, 800, 1500):
+            tiny_info = ping_expert.collect_uncommitted(self.workdir, limit=tiny)
+            long_path = "/tmp/" + ("nested/" * 15) + "diff-tiny.patch"
+            tiny_rendered = ping_expert.render_uncommitted(tiny_info, long_path)
+            self.assertLessEqual(len(tiny_rendered), tiny)
+            # Never emit a half-sliced pathname.
+            if "/tmp/nested/" in tiny_rendered:
+                self.assertIn(long_path, tiny_rendered)
+
+        # Many tiny one-line files must pack dozens of whole files without wasting budget (no small-file starvation).
+        for i in range(120):
+            write("src/m_%03d.py" % i, "val = %d\n" % i)
+        git("add", ".")
+        git("commit", "-q", "-m", "many")
+        for i in range(120):
+            write("src/m_%03d.py" % i, "val = %d\n" % (i + 1))
+        many_info = ping_expert.collect_uncommitted(self.workdir, limit=10000)
+        self.assertTrue(many_info["truncated"])
+        shown_chunks = [ln for ln in many_info["body"].split("\n") if ln.startswith("diff --git ")]
+        self.assertGreaterEqual(len(shown_chunks), 30)
+        self.assertLess(len(shown_chunks), 120)
+        many_rendered = ping_expert.render_uncommitted(many_info, "/tmp/diff-many.patch")
+        self.assertLessEqual(len(many_rendered), 10000)
+        self.assertGreater(len(many_rendered), 7000)
+
+    @unittest.skipUnless(shutil.which("git"), "git is not installed")
+    def test_diff_git_edge_cases_renames_spaces_typechange_crlf_conflicts_and_config(self):
+        def git(*args, check=True):
+            return subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@example.com"] + list(args),
+                                  cwd=self.workdir, check=check, capture_output=True)
+
+        git("init", "-q")
+        # Hostile user gitconfig settings that break naive git diff parsers.
+        git("config", "diff.noprefix", "true")
+        git("config", "diff.mnemonicPrefix", "true")
+        git("config", "core.quotePath", "true")
+        git("config", "color.diff", "always")
+        git("config", "color.status", "always")
+        git("config", "diff.submodule", "log")
+
+        # Unborn HEAD still returns git status --short cleanly without ANSI codes.
+        with open(os.path.join(self.workdir, "my file.py"), "wb") as f:
+            f.write(b"a = 1\rinline\x0cformfeed\n" * 5)
+        git("add", "my file.py")
+        unborn = ping_expert.collect_uncommitted(self.workdir, limit=80000)
+        self.assertIn("$ git status --short", unborn["text"])
+        self.assertNotIn("\x1b[", unborn["text"])
+        self.assertIn("my file.py", unborn["text"])
+
+        with open(os.path.join(self.workdir, "old name.py"), "w", encoding="utf-8") as f:
+            f.write("\n".join("row_%d = %d" % (i, i) for i in range(40)) + "\n")
+        with open(os.path.join(self.workdir, "sym.py"), "w", encoding="utf-8") as f:
+            f.write("original = 1\n")
+        with open(os.path.join(self.workdir, "conflict.py"), "w", encoding="utf-8") as f:
+            f.write("base\n")
+        git("add", ".")
+        git("commit", "-q", "-m", "base")
+
+        # Create a merge conflict on conflict.py alongside rename, space path, type change, and CR/FF bytes.
+        git("checkout", "-q", "-b", "other")
+        with open(os.path.join(self.workdir, "conflict.py"), "w", encoding="utf-8") as f:
+            f.write("other\n")
+        git("commit", "-q", "-am", "other")
+        git("checkout", "-q", "-")
+        with open(os.path.join(self.workdir, "conflict.py"), "w", encoding="utf-8") as f:
+            f.write("ours\n")
+        git("commit", "-q", "-am", "ours")
+        git("merge", "other", check=False)
+
+        with open(os.path.join(self.workdir, "my file.py"), "wb") as f:
+            f.write(b"a = 2\rinline\x0cformfeed\n" * 60)
+        os.rename(os.path.join(self.workdir, "old name.py"), os.path.join(self.workdir, "new name.py"))
+        with open(os.path.join(self.workdir, "new name.py"), "a", encoding="utf-8") as f:
+            f.write("extra = True\n")
+        git("add", "old name.py", "new name.py")
+        os.remove(os.path.join(self.workdir, "sym.py"))
+        os.symlink("my file.py", os.path.join(self.workdir, "sym.py"))
+
+        info = ping_expert.collect_uncommitted(self.workdir, limit=2500)
+        self.assertTrue(info["truncated"])
+        self.assertNotIn("\x1b[", info["header"])
+        self.assertNotIn("\x1b[", info["body"])
+        # No stray trailing tab on space-containing path; rename & typechange & conflict all parsed cleanly.
+        self.assertIn(" my file.py | ", info["header"])
+        self.assertNotIn("my file.py\t", info["header"])
+        self.assertIn("old name.py -> new name.py", info["header"])
+        self.assertIn("sym.py", info["header"])
+        self.assertIn("conflict.py", info["header"])
+        # Spill line numbers must stay LF-exact even with lone CR and form-feed (\x0c) in diff content!
+        spill_lines = info["spill_text"].split("\n")
+        for match in re.finditer(r"lines (\d+)-(\d+)", info["manifest"]):
+            l1, l2 = int(match.group(1)), int(match.group(2))
+            self.assertTrue(spill_lines[l1 - 1].startswith("diff --git "), spill_lines[l1 - 1])
+            self.assertLessEqual(l2, len(spill_lines))
+        # Paired type-change chunks (sym.py delete + symlink create) preserve delete-before-create order.
+        sym_del = info["spill_text"].find("diff --git a/sym.py b/sym.py\ndeleted file mode")
+        sym_new = info["spill_text"].find("diff --git a/sym.py b/sym.py\nnew file mode 120000")
+        self.assertGreaterEqual(sym_del, 0)
+        self.assertGreater(sym_new, sym_del)
+        # Multi-byte UTF-8 octal escapes and C-quoted binary/mode-only diff headers without ---/+++ lines.
+        self.assertEqual(ping_expert._unquote_git_path('"\\344\\270\\255\\t\\b\\ffile.py"'), "中\t\b\ffile.py")
+        quoted_bin = ping_expert.parse_diff_chunk(
+            'diff --git "a/dir/foo\\tbar.png" "b/dir/foo\\tbar.png"\n'
+            'index 1111111..2222222 100644\n'
+            'Binary files "a/dir/foo\\tbar.png" and "b/dir/foo\\tbar.png" differ'
+        )
+        self.assertEqual(quoted_bin["new_path"], "dir/foo\tbar.png")
+        self.assertEqual(ping_expert.classify_diff_tier(quoted_bin, set(), set()), 4)
+        quoted_mode = ping_expert.parse_diff_chunk(
+            'diff --git "a/dir/foo\\tbar.svg" "b/dir/foo\\tbar.svg"\nold mode 100644\nnew mode 100755'
+        )
+        self.assertEqual(quoted_mode["new_path"], "dir/foo\tbar.svg")
+        self.assertEqual(ping_expert.classify_diff_tier(quoted_mode, set(), set()), 4)
+
+        # Failed/timed-out git diff HEAD on a committed repo reports an explicit note instead of silent omission.
+        orig_run_git = ping_expert.run_git_bytes
+
+        def fail_diff(args, cwd, timeout=20, max_bytes=None, stdin_bytes=None):
+            if "diff" in args:
+                return None, b"", False
+            return orig_run_git(args, cwd, timeout=timeout, max_bytes=max_bytes, stdin_bytes=stdin_bytes)
+
+        try:
+            ping_expert.run_git_bytes = fail_diff
+            failed_info = ping_expert.collect_uncommitted(self.workdir, limit=80000)
+            self.assertIn("git diff HEAD failed or timed out", failed_info["text"])
+            self.assertIn("$ git status --short", failed_info["text"])
+        finally:
+            ping_expert.run_git_bytes = orig_run_git
+
+    @unittest.skipUnless(shutil.which("git"), "git is not installed")
+    def test_diff_spill_file_isolated_per_backend_parallel_and_cleaned_up(self):
+        def git(*args):
+            subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@example.com"] + list(args),
+                           cwd=self.workdir, check=True, capture_output=True)
+
+        git("init", "-q")
+        with open(os.path.join(self.workdir, "core.py"), "w", encoding="utf-8") as f:
+            f.write("\n".join("v_%03d = %d" % (i, i) for i in range(250)) + "\n")
+        with open(os.path.join(self.workdir, "README.md"), "w", encoding="utf-8") as f:
+            f.write("doc line\n" * 200)
+        git("add", ".")
+        git("commit", "-q", "-m", "init")
+        with open(os.path.join(self.workdir, "core.py"), "w", encoding="utf-8") as f:
+            f.write("\n".join("v_%03d = %d" % (i, i + 1) for i in range(250)) + "\n")
+        with open(os.path.join(self.workdir, "README.md"), "w", encoding="utf-8") as f:
+            f.write("doc line updated\n" * 200)
+
+        panel = (
+            "claude:claude-fable-5-2:xhigh,"
+            "claude:claude-opus-5-5:high,"
+            "agy:gemini-4-carbon-high,"
+            "codex:gpt-6.3-astra:max"
+        )
+        # Warm both Claude sessions first so the truncated 4-peer ping runs both Claude models concurrently.
+        warm_text, warm_failed = self.client(
+            PING_EXPERT_ADVISORS="claude:claude-fable-5-2:xhigh,claude:claude-opus-5-5:high",
+        ).tool("ask_expert", question="Warm sessions?", workdir=self.workdir, wait_seconds=60)
+        self.assertFalse(warm_failed, warm_text)
+        warm_count = len(self.calls())
+
+        text, failed = self.client(
+            PING_EXPERT_ADVISORS=panel,
+            PING_EXPERT_DIFF_LIMIT="3500",
+            FAKE_SLEEP="0.6", FAKE_AGY_SLEEP="0.6", FAKE_CODEX_SLEEP="0.6",
+        ).tool("ask_expert", question="Review big change?", workdir=self.workdir, wait_seconds=60)
+        self.assertFalse(failed, text)
+        self.assertEqual(text.count("<expert_opinion"), 4)
+
+        claude_calls = self.calls()[warm_count:]
+        agy_calls = self.second_calls()
+        codex_calls = self.codex_advisor_calls()
+        self.assertEqual(len(claude_calls), 2)
+        self.assertEqual(len(agy_calls), 1)
+        self.assertEqual(len(codex_calls), 1)
+        # Both Claude peers overlapped concurrently while reading their own isolated spill files.
+        self.assertLess(claude_calls[0]["start"], claude_calls[1]["end"])
+        self.assertLess(claude_calls[1]["start"], claude_calls[0]["end"])
+
+        state = os.path.realpath(os.path.join(self.env["PING_EXPERT_HOME"], "test"))
+        all_spill_paths = []
+        for kind, call in [("claude", claude_calls[0]), ("claude", claude_calls[1]),
+                           ("agy", agy_calls[0]), ("codex", codex_calls[0])]:
+            sp = call["spill"]
+            self.assertIsNotNone(sp, kind)
+            self.assertTrue(sp["exists"], (kind, sp))
+            self.assertTrue(os.path.isabs(sp["path"]), (kind, sp["path"]))
+            self.assertEqual(sp["mode"], "0o600", (kind, sp["mode"]))
+            all_spill_paths.append(sp["path"])
+            if kind == "claude":
+                self.assertEqual(os.path.dirname(sp["path"]), os.path.join(state, "cwd", "diffs"))
+            elif kind == "agy":
+                self.assertEqual(os.path.dirname(sp["path"]), os.path.join(state, "agy"))
+            else:
+                self.assertEqual(os.path.dirname(sp["path"]), os.path.realpath(call["cwd"]))
+            # Line range in prompt resolves to README.md's exact diff header in the spill file.
+            m = re.search(r"- README\.md \(omitted: \d+ chars; lines (\d+)-(\d+)\)", call["prompt"])
+            self.assertIsNotNone(m, call["prompt"])
+            lines = sp["text"].split("\n")
+            self.assertEqual(lines[int(m.group(1)) - 1], "diff --git a/README.md b/README.md")
+            self.assertIn("Full diff saved for this ping only (removed after this turn):", call["prompt"])
+
+        # All four parallel invocations received distinct spill files, and all are cleaned up afterwards.
+        self.assertEqual(len(set(all_spill_paths)), 4)
+        for p in all_spill_paths:
+            self.assertFalse(os.path.exists(p), p)
+        self.assertEqual(os.listdir(os.path.join(state, "agy")), [])
+        self.assertEqual(os.listdir(os.path.join(state, "cwd", "diffs")), [])
+
+        # Stale sweep deletes files older than max(24h, 2*timeout) but preserves recent live files.
+        diffs_dir = os.path.join(state, "cwd", "diffs")
+        stale = os.path.join(diffs_dir, "diff-stale-1.patch")
+        recent = os.path.join(diffs_dir, "diff-recent-1.patch")
+        for path in (stale, recent):
+            with open(path, "w") as f:
+                f.write("x\n")
+        now = time.time()
+        os.utime(stale, (now - 100000, now - 100000))
+        os.utime(recent, (now - 1800, now - 1800))
+        fresh = ping_expert.write_spill_file(diffs_dir, "abc123", "diff\n")
+        try:
+            self.assertFalse(os.path.exists(stale))
+            self.assertTrue(os.path.exists(recent))
+            self.assertTrue(os.path.exists(fresh))
+        finally:
+            for path in (recent, fresh):
+                if os.path.exists(path):
+                    os.remove(path)
+
+        # Raw 10 MB safety cap and 2 MB spill cap behave gracefully when exceeded.
+        orig_spill = ping_expert.DIFF_SPILL_LIMIT
+        orig_raw = ping_expert.DIFF_RAW_CAP
+        try:
+            ping_expert.DIFF_SPILL_LIMIT = 4000
+            capped_spill = ping_expert.collect_uncommitted(self.workdir, limit=1500)
+            self.assertTrue(capped_spill["truncated"])
+            self.assertLessEqual(len(capped_spill["spill_text"].encode("utf-8")), 4000)
+            self.assertIn("beyond 2 MB spill cap", capped_spill["manifest"])
+
+            ping_expert.DIFF_RAW_CAP = 500
+            capped_raw = ping_expert.collect_uncommitted(self.workdir, limit=4000)
+            self.assertFalse(capped_raw["truncated"])
+            self.assertIn("10 MB safety cap", capped_raw["text"])
+            self.assertIn("$ git diff HEAD --stat", capped_raw["text"])
+        finally:
+            ping_expert.DIFF_SPILL_LIMIT = orig_spill
+            ping_expert.DIFF_RAW_CAP = orig_raw
+
+        # OSError writing the spill file degrades cleanly without failing the advisor.
+        orig_write_spill = ping_expert.write_spill_file
+        try:
+            def boom(*args, **kwargs):
+                raise OSError("disk full")
+
+            ping_expert.write_spill_file = boom
+            saved_env = dict(os.environ)
+            try:
+                os.environ.update(self.env)
+                os.environ["PING_EXPERT_DIFF_LIMIT"] = "3500"
+                os.environ["PING_EXPERT_ADVISORS"] = "claude:claude-fable-5-2:xhigh"
+                res = ping_expert.ask("Still works?", self.workdir, "t", caller_model="")
+                self.assertEqual(len(res["opinions"]), 1)
+                self.assertIn("Read the files directly for omitted changes.", self.calls()[-1]["prompt"])
+            finally:
+                os.environ.clear()
+                os.environ.update(saved_env)
+        finally:
+            ping_expert.write_spill_file = orig_write_spill
 
     def test_pi_package_manifest_matches_version(self):
         root = os.path.dirname(SCRIPT)

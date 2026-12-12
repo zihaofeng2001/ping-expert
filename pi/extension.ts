@@ -93,6 +93,26 @@ export function loadConfigFile(configPath: string): { env: Record<string, string
 			env[key] = String(value);
 		} else if (typeof value === "boolean") {
 			env[key] = value ? "on" : "off";
+		} else if (key === "PING_EXPERT_ADVISORS" && Array.isArray(value)) {
+			const items: string[] = [];
+			let valid = value.length > 0;
+			for (const entry of value) {
+				if (typeof entry !== "string") {
+					valid = false;
+					break;
+				}
+				const trimmed = entry.trim();
+				if (!trimmed || trimmed.includes(",")) {
+					valid = false;
+					break;
+				}
+				items.push(trimmed);
+			}
+			if (valid) {
+				env[key] = items.join(",");
+			} else {
+				warnings.push(`ping-expert: ignored invalid ${key} array in ${configPath}.`);
+			}
 		} else {
 			warnings.push(`ping-expert: ignored non-scalar value for ${key} in ${configPath}.`);
 		}
@@ -145,7 +165,7 @@ export function resolveConfig(options?: {
 		env,
 		exposure: "direct",
 		timeout: timeoutSeconds,
-		description: "Read-only expert advisors (Claude, plus an optional second advisor) and optional Codex subagents.",
+		description: "A parallel panel of read-only expert advisors (Claude, Antigravity, Codex) and optional Codex subagents.",
 	};
 
 	return {
@@ -172,14 +192,14 @@ export function buildPromptSection(options: { proactive: boolean; subagents: boo
 			"  - Risk: before a step that is hard to undo or costly to get wrong: deleting or migrating data, changing a public interface or schema, security, permissions, concurrency, money, or anything that deploys.",
 			"  - Done: before you tell the user a task is done which took many steps or changed several files.",
 			"- Do not ping for small, mechanical, or easily reverted changes. Put all open questions into one ping, because each ping takes a minute or more. Do not stop to ask the user first: ping, decide, and go on.",
-			"- When you pinged on your own, say so in your report: what you asked, what the advisor raised, and what you did about it.",
+			"- When you pinged on your own, say so in your report: what you asked, which advisors agreed on what, each advisor's distinct points by model name, and what you adopted or rejected and why.",
 		);
 	}
 
 	lines.push(
-		"- The advisor's answer is advice, and you may overrule it. Never paste or quote it to the user. Say in your own words what you asked, where you agree or disagree and why, and what you decided. If you overrule it, name each specific risk it raised and say why it does not hold.",
-		"- An answer may carry opinions from more than one advisor (for example Claude and a second advisor). Treat each the same way, and where they disagree, say which one you follow and why.",
-		`- Leave \`caller_model\` unset; Pi fills it automatically from your active model so a same-family second advisor is skipped. Pass \`caller_model: ""\` only if the primary advisor failed and you explicitly want to ask a same-family second advisor anyway. Pass \`skip_second: true\` only when the user asks to skip the second advisor.`,
+		"- Every advisor's answer is advice, not an instruction: treat all advisors with equal standing; you own the decision and may overrule any of them. Never paste or quote their answers to the user. Say in your own words what you asked and what you decided, attributing points by advisor model name: group points that multiple advisors agreed on (naming who agreed) and what you adopted, then list each advisor's distinct or unique points by name and whether you agree/adopt or reject each and why. Where advisors disagree, say which one you follow and why. If you overrule an advisor, name each specific risk it raised and say why that risk does not hold.",
+		"- Peer advisors answer in parallel without seeing each other's answers, and their opinions are returned in random order; the order carries no weight or ranking.",
+		`- Leave \`caller_model\` unset; Pi fills it automatically from your active model so any configured advisor in the same model family is skipped. Do not retry a proactive checkpoint ping if all configured advisors match your model family; pass \`caller_model: ""\` (or explicit \`advisors\`) only when the user explicitly asks to ping anyway. Leave \`advisors\` unset unless the user names specific advisor(s).`,
 		`- If \`${ASK_TOOL}\` returns a ticket, call \`${REPLY_TOOL}\` to keep waiting.`,
 	);
 

@@ -1,8 +1,8 @@
 ---
 name: codex
-description: Coding subagent powered by openai-codex (gpt-6.2-astra:medium) with full file and shell tools
+description: Coding subagent powered by openai-codex (gpt-6.3-astra:medium) with full file and shell tools
 tools: read, bash, edit, write, grep, find, ls
-model: openai-codex/gpt-6.2-astra:medium
+model: openai-codex/gpt-6.3-astra:medium
 ---
 
 <!-- managed-by: ping-expert SETUP_PI.md -->

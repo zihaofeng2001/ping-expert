@@ -1,7 +1,7 @@
 {
   "name": "ping-expert",
-  "version": "0.7.0",
-  "description": "Read-only expert advisors (Claude, plus an optional second advisor) and optional Codex subagents for Pi.",
+  "version": "0.8.0",
+  "description": "A parallel panel of read-only expert advisors (Claude, Antigravity, Codex) and optional Codex subagents for Pi.",
   "license": "MIT",
   "repository": {
     "type": "git",

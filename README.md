@@ -1,41 +1,44 @@
 # ping-expert
 
-Read-only expert advisors (Claude by default, plus an optional second advisor such as
-Gemini Carbon) that any coding agent can ping for a second opinion, plus optional Codex
+A parallel panel of read-only expert advisors (Claude, Antigravity/Gemini, and/or read-only
+Codex) that any coding agent can ping for independent opinions, plus optional Codex
 subagents that the agent can hand coding tasks to.
 
 Inspired by https://x.com/jon_barron/status/2126793821606629749
 
 Subagents inspired by https://x.com/wenhaocha1/status/2124906658317152408
 
-The workflow: many worker agents (Gemini, Codex, or anything else) write the code.
-Read-only advisors sit beside them — one persistent Claude session per repository, plus an
-optional second advisor (such as Gemini Carbon) that answers in parallel. They cannot
-write code, and you never read their output. When you want a second opinion in a worker
-thread, you tell the worker to ping an expert (or ping Claude). On a longer task the
-worker also pings on its own, at a few checkpoints. The worker is free to overrule the
-advisors, and it must rewrite their takes in its own words before it shows you anything.
+The workflow: many worker agents (Gemini, Codex, Claude, or anything else) write the code.
+A panel of independent read-only advisors sits beside them — any mix of Claude Code
+sessions (persistent per repository and model), Antigravity models (such as Gemini Carbon),
+and read-only Codex models (such as GPT-6.3-Astra at `max` effort). Every advisor in the
+panel is an equal peer queried in parallel: none knows any rank or sees another's answer,
+and their opinions come back in random order. They cannot write code, and you never read
+their raw output. When you want an expert take in a worker thread, you tell the worker to
+ping an expert. On a longer task the worker also pings on its own, at a few checkpoints.
+The worker is free to overrule any advisor, and it must rewrite their takes in its own
+words before it shows you anything.
 
 `ping-expert` is the piece that connects the two sides: a single-file MCP server with
 no dependencies. A ping is one tool call, so the worker asks, waits, and gets the
-answer inside the same turn. Nothing is passed through shared files.
+answers inside the same turn. Nothing is passed through shared files.
 
-The same server can also give a worker [subagents](#subagents): a second coding model
+The same server can also give a worker [subagents](#subagents): a separate coding model
 that the worker hands tasks to. That part is optional and off by default.
 
-![How ping-expert works: you talk to the workers. Each worker reaches the ping-expert MCP server. ask_expert goes through a file lock, one ping at a time, to one read-only Claude session (plus an optional second advisor). The optional run_subagent starts Codex subagents, which write your code inside a sandbox.](docs/ping-expert-flow.png)
+![How ping-expert works: you talk to the workers. Each worker reaches the ping-expert MCP server. ask_expert queries a parallel panel of read-only peer advisors (Claude, Antigravity, Codex) and returns their opinions in random order. The optional run_subagent starts Codex subagents, which write your code inside a sandbox.](docs/ping-expert-flow.png)
 
 ## What you get
 
 | Rule | How it is enforced |
 |---|---|
-| Claude cannot write code | Hard. The advisor starts with `--tools "Read,Grep,Glob"`, so no edit or shell tool exists in its session. `ping-expert` refuses to start if you configure a tool that can write or execute. The session also runs with `--restricted`: your Claude Code settings, hooks, plugins and skills are not loaded, and the file tools cannot read outside the worker's checkout. |
-| One advisor for all workers | Hard. Every ping to a model resumes that model's one Claude Code session, and a file lock makes concurrent pings take turns. Worktrees of one repository share an advisor; different repositories get different advisors, and so do different directories outside git. An agent that names its thread asks on a [branch](#branches) of that session instead: a copy that answers at the same time as the others. |
-| A second advisor answers beside Claude, if you turn it on | Hard for what it can change. [The second advisor](#a-second-advisor) is a model of the Antigravity CLI. It starts with deny rules for writing files, running commands and calling MCP servers, and Antigravity refuses those tools whatever the model tries. |
+| Advisors cannot write code | Hard for what they can change. Claude advisors start with `--tools "Read,Grep,Glob" --restricted` (no edit/shell tool exists, no user settings/hooks/plugins/skills, and file reads stay inside `workdir` and Claude's own neutral `cwd`). Antigravity advisors run with `--settings` deny rules for writing files, running commands and calling MCP servers. Codex advisors run with `-s read-only`, `approval_policy="never"`, `web_search="disabled"`, `--ignore-user-config`, `--ignore-rules`, `--ephemeral`, `--disable apps/plugins/hooks`, `mcp_servers={}`, an isolated temp cwd outside the state dir, and event-stream abort on any non-allowlisted item type (note: unlike Claude's `--restricted`, Codex read-only commands are not restricted to reads inside `workdir`). |
+| Parallel peer panel with no rank or ordering bias | Hard. Every advisor in `PING_EXPERT_ADVISORS` runs concurrently as an equal peer with a symmetric prompt — none is told it is primary/second/third and none sees another advisor's answer. Opinions are returned in random order per ping, and `caller_model` skips any peer in the same model family symmetrically across all backends. |
+| Persistent Claude memory per repository and model | Hard. Each Claude model in the panel keeps one Claude Code session per repository (worktrees share it; per-model file locks let different Claude models answer in parallel). A worker that names its thread asks on a [branch](#branches) of that session instead. Antigravity and Codex advisors are stateless. |
 | The worker pings on its own at checkpoints | Soft. The checkpoints are in the server's MCP instructions, in the tool description, and in the rules file (or, in Pi, the extension's system prompt). The worker model decides when one applies; nothing forces it. |
-| You never read the advisor's output | By design. The advisor has no interface. Its answers go to the worker and to a local log file. |
-| The advisors see the uncommitted work | Hard. `ping-expert` runs `git status` and `git diff HEAD` in the worker's checkout and attaches the result to every ping, so it does not depend on the worker. |
-| The worker may overrule the advisors and must rewrite their take; when it overrules, it must name the risk raised and say why it does not hold | Soft. This is an instruction in the server's MCP instructions, in the tool description and after every answer. The worker model follows it; nothing forces it. |
+| You never read the advisors' raw output | By design. Advisors have no interface. Their answers go to the worker and to a local log file. |
+| The advisors see the uncommitted work | Hard. `ping-expert` runs `git status` and `git diff HEAD` in the worker's checkout once per ping (prioritizing pointed `paths`, source, tests, docs, then generated/asset files, up to `PING_EXPERT_DIFF_LIMIT`, with a temporary full-diff file and line index when truncated) and attaches the result to every peer, so it does not depend on the worker. |
+| The worker may overrule any advisor and must rewrite their takes with per-advisor attribution; when it overrules, it must name the risk raised and say why it does not hold | Soft. This is an instruction in the server's MCP instructions, in the tool description and after every answer (grouping shared consensus and calling out each advisor's distinct points by model name). The worker model follows it; nothing forces it. |
 
 ## Requirements
 
@@ -43,10 +46,11 @@ that the worker hands tasks to. That part is optional and off by default.
 - The [Claude Code](https://code.claude.com/docs) CLI, installed and signed in on the same
   machine (`claude` on your `PATH`). It must know the `--restricted` flag; 2.1.332 is the
   version tested. Each ping uses your Claude usage.
-- For subagents only: the [Codex](https://github.com/openai/codex) CLI, installed and
-  signed in (`codex` on your `PATH`). 0.172.0 is the version tested.
-- For the second advisor only: the Antigravity CLI, installed and signed in (`agy` on
-  your `PATH`). 1.5.22 is the version tested.
+- For subagents or read-only Codex advisors: the [Codex](https://github.com/openai/codex)
+  CLI, installed and signed in (`codex` on your `PATH`). 0.172.0 was tested for subagents
+  and 0.177.1 for read-only Codex advisors.
+- For Antigravity peers (`agy:`): the Antigravity CLI, installed and signed in
+  (`agy` on your `PATH`). 1.5.22 is the version tested.
 - For the Pi package extension only: Pi with built-in MCP support (`pi` on your `PATH`;
   1.9.0 is the version tested) and `python3` on your `PATH`.
 - macOS or Linux. Windows is untested; it has no `flock`, so only pings from the same
@@ -96,7 +100,8 @@ tell me what you installed, which files you changed, and any `pi auth login` com
 still need to run.
 ```
 
-Add *"Include the second advisor (`gemini-4-carbon-high`)"* or *"Include Claude Mythos
+Add *"Include a peer advisor panel (`claude:claude-fable-5-2:xhigh`,
+`agy:gemini-4-carbon-high`, `codex:gpt-6.3-astra:max`)"* or *"Include Claude Mythos
 (`claude-mythos-5-2`)"* to that prompt if you want those opt-in pieces too. Read
 [SETUP_PI.md](SETUP_PI.md) and [`docs/pi-setup/`](docs/pi-setup/) first if you want to
 review what the agent will install and change. Start a new `pi` session afterwards.
@@ -250,20 +255,25 @@ and Pi's MCP request `timeout` to `max(60, wait + 30)` (180 s by default, overri
 60 s default), injects the checkpoint and rewrite rules into the system prompt, clamps
 oversized `wait_seconds` calls to `max(0, timeout - 15)`, fills missing or resolves
 relative/`~` `workdir` values, and fills `caller_model` automatically from Pi's active
-model (so same-family second-advisor skipping works without relying on the model to know its
-own name; pass `caller_model: ""` to opt out). Pi shares the same advisor sessions, state
+model (so same-family peer skipping works without relying on the model to know its own
+name; pass `caller_model: ""` to opt out). Pi shares the same advisor sessions, state
 directory (`~/.local/state/ping-expert`), and file locks as Antigravity, Claude Code, and
 shell `ping-expert ask` calls on the same repository.
 
 To configure `PING_EXPERT_*` settings persistently for Pi, create
 `~/.pi/agent/ping-expert.json` (or `$PI_CODING_AGENT_DIR/ping-expert.json` if set;
 user-level only — project files are never read, non-`PING_EXPERT_*` keys are ignored,
-strings/numbers/booleans are accepted with booleans mapped to `on`/`off`, and shell
-environment variables override it):
+strings/numbers/booleans are accepted with booleans mapped to `on`/`off`,
+`PING_EXPERT_ADVISORS` also accepts a JSON array of strings, and shell environment
+variables override it):
 
 ```json
 {
-  "PING_EXPERT_SECOND": "gemini-4-carbon-high",
+  "PING_EXPERT_ADVISORS": [
+    "claude:claude-fable-5-2:xhigh",
+    "agy:gemini-4-carbon-high",
+    "codex:gpt-6.3-astra:max"
+  ],
   "PING_EXPERT_SUBAGENTS": "on",
   "PING_EXPERT_WAIT": 150
 }
@@ -335,6 +345,7 @@ Code.
 | A network that drops, Codex 0.172.0, called directly over MCP | The network was cut for 90 s under a running subagent. The waiting call returned 20 s after the subagent noticed and named the loss, returned again when the subagent was back, and the task finished. A subagent that was stopped at the timeout left no command running. |
 | Branches, Claude Code 2.1.333 with Claude Haiku, called from a shell | Two named threads asked in the same second. Both answered from what the shared advisor had been told before. One of them then read the other's exchange from its file, and the next ping to the shared advisor named both threads. |
 | A second advisor, Antigravity CLI 1.5.22 with Gemini 4 Carbon (High), called from a shell | One ping returned both opinions after 124 s; Claude Haiku had answered after 8 s. Asked to create a file, Carbon reported that `write_file` was refused, and the checkout was unchanged. In separate headless runs with Carbon (Low), the deny rules stopped file writes, commands in and outside the sandbox, and a subagent's write; without them all of these went through. An `unsandboxed(*)` deny rule alone did not stop a command outside the sandbox. |
+| Read-only Codex advisor, Codex CLI 0.177.1 with GPT-6.3-Astra (`max`) on macOS, called from a shell | One ping with `PING_EXPERT_SECOND=codex:gpt-6.3-astra:max` returned both Claude and GPT-6.3-Astra (`max`) opinions with `file:line` evidence from an isolated temp directory. In separate macOS probes against `codex exec -s read-only --ignore-user-config --ignore-rules --ephemeral --disable apps --disable plugins --disable hooks -c 'mcp_servers={}'`, both `apply_patch` and shell writes to `/tmp` were blocked, project `AGENTS.md` and `.codex/config.toml` canaries were ignored, and the 355 remote app tools were not loaded. (Linux sandbox behaviour is untested.) |
 | Swarms, Antigravity CLI 1.5.20 with Gemini 4 Carbon, headless | In four small swarms the coordinator had the MCP tools and no worker had them; the workers did have the rules file. A worker's shell `ask` command failed inside the terminal sandbox and worked outside it. A worker in a `share` workspace and one in the coordinator's checkout reached the same advisor. These runs used version 0.3.0 (before the rename to `ping-expert`): no swarm has been run with branches yet. |
 
 ## Use it
@@ -358,11 +369,20 @@ the worker does not ping on its own. The quick setup does it for you. (In Pi, th
 extension injects these rules into the system prompt automatically, so no rules file edit
 is needed.)
 
-Claude only has the tools `Read`, `Grep` and `Glob`, so it cannot run `git diff`.
-`ping-expert` does that for it: every ping carries `git status --short` and
-`git diff HEAD` of the worker's checkout, up to 60,000 characters. The worker only has
-to pass the right `workdir`, which the tool marks as required. Test output and anything
-else that is not in the files still has to go in `context`.
+Claude (`Read`, `Grep`, `Glob`) and Antigravity (`command(*)` denied) cannot run `git diff`.
+`ping-expert` does that for them: every ping carries `git status --short`, a summary of
+changed files, and a prioritized `git diff HEAD` of the worker's checkout, up to 80,000
+characters by default (`PING_EXPERT_DIFF_LIMIT`). Files pointed at in `paths` (or `--path`
+on the CLI) come first, followed by core source/config, tests, docs, and finally generated
+files, lockfiles, and assets (respecting `.gitattributes` `linguist-generated`, `generated`,
+and `-diff`). Within a tier that exceeds the remaining budget, smaller files are kept whole
+before large diffs are truncated cleanly on hunk/line boundaries. When a diff is truncated,
+`ping-expert` writes the prioritized full patch (whole chunks up to a 2 MB spill cap; raw
+diffs exceeding a 10 MB safety cap fall back to `--stat` summary only) to a temporary `0600`
+file readable by each advisor for that turn only and appends exact line ranges and continuation
+line numbers so advisors can read missing hunks directly. The worker only has to pass the right
+`workdir`, which the tool marks as required. Test output and anything else that is not in the
+files still has to go in `context`.
 
 ### Pings without asking
 
@@ -387,14 +407,15 @@ markers; edit it there to say what counts as important in your work, for example
 setting `PING_EXPERT_PROACTIVE` to `off` or `false` in `ping-expert.json` automatically
 omits the checkpoint rules from the system prompt.)
 
-Each ping uses Claude at `xhigh` effort and takes a minute or more, and pings to one
-repository take turns. More checkpoints mean more waiting and more usage.
+Each ping queries every active peer advisor in parallel and typically takes a minute or
+more (as long as the slowest active peer). More checkpoints mean more waiting and more
+usage across your configured backends.
 
 ### Tools
 
 | Tool | Purpose |
 |---|---|
-| `ask_expert(question, context?, paths?, workdir, thread?, model?, effort?, caller_model?, skip_second?, wait_seconds?)` | Ask. Blocks until the advisor answers or the wait runs out; then it returns a ticket. With `thread`, the question goes to that thread's [branch](#branches). `caller_model` skips a second advisor in the same model family; `skip_second: true` skips the second advisor for this ping. |
+| `ask_expert(question, context?, paths?, workdir, thread?, advisors?, caller_model?, wait_seconds?)` | Ask all configured peer advisors in parallel. Blocks until they answer or the wait runs out; then returns a ticket. With `thread`, persistent Claude advisors give you a [branch](#branches). `advisors` overrides the panel for one ping when the user names specific advisor(s); `caller_model` skips any configured peer in the same model family. |
 | `expert_reply(ticket?, wait_seconds?)` | Keep waiting for an answer. Without a ticket it returns this thread's latest question. |
 
 A slow answer is never lost. If the wait runs out, or the client gives up on the call,
@@ -403,71 +424,96 @@ closes during a question, the server stays until the advisor has finished. If th
 is terminated (`SIGTERM`), it stops the advisor processes too, so no stray process keeps
 writing to the session.
 
-### A second advisor
+<a id="a-second-advisor"></a>
+### Parallel peer advisor panel
 
-A worker can get two opinions on one ping: Claude's, and that of a second model that the
-Antigravity CLI runs. The setup this was built for is a Gemini 4 Neon worker that also
-hears Gemini 4 Carbon. Name the model where you register the server:
+`ping-expert` queries all configured advisors in `PING_EXPERT_ADVISORS` **in parallel as
+equal peers** — there is no primary/second/third hierarchy, none of the advisors is told
+any rank or sees another advisor's answer, and their opinions come back in **random
+order** on every ping:
+
+- `claude:<model>[:<effort>]` — Claude Code CLI (`claude -p --tools ... --restricted`),
+  effort in `low`, `medium`, `high`, `xhigh` (default), or `max`. Persistent per-model
+  session and branches.
+- `agy:<model>` — Antigravity CLI (`agy --print`), as `agy models` lists it (for example
+  `agy:gemini-4-carbon-high`). Stateless, read-only deny rules.
+- `codex:<model>[:<effort>]` — Codex CLI (`codex exec -s read-only`), effort in `low`,
+  `medium`, `high`, `xhigh` (default), or `max` (for example `codex:gpt-6.3-astra:max`).
+  Stateless, read-only sandbox.
+
+For example, to query Claude Fable, Gemini 4 Carbon (High), and GPT-6.3-Astra (`max`) as
+three equal peers in parallel:
 
 ```bash
-agy mcp add --env PING_EXPERT_WAIT=150 --env PING_EXPERT_SECOND=gemini-4-carbon-high ping-expert -- ping-expert
+agy mcp add --env PING_EXPERT_WAIT=150 \
+  --env PING_EXPERT_ADVISORS=claude:claude-fable-5-2:xhigh,agy:gemini-4-carbon-high,codex:gpt-6.3-astra:max \
+  ping-expert -- ping-expert
 ```
 
-`agy models` lists the names. Every ping, from `ask_expert` or from the shell command,
-then does this:
+(Legacy `PING_EXPERT_MODEL` / `PING_EXPERT_EFFORT` + `PING_EXPERT_SECOND` still work when
+`PING_EXPERT_ADVISORS` is unset; if `PING_EXPERT_ADVISORS` is set, it takes precedence.)
 
-- The second advisor gets the same question, context, paths and diff as Claude, at the
-  same time. Neither sees the other's answer.
-- The answer carries both opinions. The worker is told to say where it agrees or
-  disagrees with each, and which one it follows where they disagree.
-- If the second advisor fails, the worker gets Claude's answer and one sentence with the
-  reason.
-- If Claude fails, for example because your usage has run out or Claude Code is signed
-  out, the worker waits for the second advisor and gets its opinion alone, with the
-  reason why Claude gave none. It is told to say so in its report. The ping fails only
-  when neither of them answers.
-- To avoid a worker asking its own model family (for example a Gemini 4 Carbon worker
-  triggering `PING_EXPERT_SECOND=gemini-4-carbon-high`), the worker can pass its own
-  model name in `caller_model` (or `--caller-model` from a shell). `ping-expert` strips
-  effort qualifiers (`low`, `medium`, `high`, `xhigh`, `max`, `minimal`, `none`,
-  `thinking`, `effort`) and skips the second advisor whenever `caller_model` is in the
-  same model family — so `Gemini 4 Carbon (Low)` or `Google Gemini 4 Carbon (High)` skips
-  `gemini-4-carbon-high`, while `Gemini 4 Neon (XHigh)` still asks both. Routing prefixes
-  such as `antigravity-acp/gemini-4-carbon` are stripped before matching. Because MCP does
-  not report the client's active model to the server, this relies on the worker knowing
-  and passing `caller_model` (soft) in most clients; in Pi, the `ping-expert` extension
-  fills `caller_model` automatically from the active model (pass `caller_model: ""` to opt
-  out). If omitted, both advisors are asked.
-- To skip the second advisor explicitly for one ping (for example when you ask the worker
-  to ask only Claude), pass `skip_second: true` in `ask_expert` or `--no-second` in
-  `ping-expert ask`.
-- Whenever the second advisor is skipped (either by `caller_model` or `skip_second`), the
-  ping does not fall back to it if Claude fails; the error says that it was skipped and
-  how to call again if you want to ask it anyway.
+Every ping, from `ask_expert` or from `ping-expert ask`, then does this:
 
-How it differs from Claude:
+- Every active peer advisor receives the same question, context, paths, and uncommitted
+  diff at the same time. None knows any rank or sees another's answer.
+- Surviving opinions are shuffled into random order and returned with a peer-panel
+  contract telling the worker to treat all advisors with equal standing, group shared
+  consensus (naming who agreed), and call out each advisor's distinct points by model name
+  with what was adopted or rejected and why.
+- If one or more peers fail (or time out under `PING_EXPERT_ADVISOR_TIMEOUT`), the worker
+  still gets every surviving opinion plus a uniform note naming each failed peer and the
+  reason. The ping fails only when zero peers answer.
+- Same-family skipping runs **symmetrically across all peers** (Claude, Antigravity, and
+  Codex alike): if `caller_model` matches a configured peer's model family, that peer is
+  skipped (for example a `claude-fable-5-2` worker skips Claude Fable and asks Carbon +
+  Astra; a `gemini-4-carbon` worker skips Carbon and asks Fable + Astra; a `gpt-6.3-astra`
+  worker skips Astra 6.3 and asks Fable + Carbon; `gpt-6.2-astra` does not skip
+  `gpt-6.3-astra`). If *all* configured peers match `caller_model`, the ping fails fast
+  without spawning any CLI and tells the worker not to retry a proactive checkpoint ping
+  (passing `caller_model: ""` or explicit `advisors` opts out when the user explicitly
+  asked to ping anyway). In Pi, `caller_model` is filled automatically from the active
+  model.
+- To ask specific advisor(s) for a single ping (bypassing the configured panel and
+  same-family skip), pass `advisors` in `ask_expert` (for example
+  `advisors: ["claude:opus:high"]` or `advisors: ["codex:gpt-6.3-astra:max"]`) or
+  `--advisors` in `ping-expert ask`. (Legacy `--model`, `--effort`, `skip_second`, and
+  `--no-second` remain accepted as hidden compatibility shims.)
 
-| | Claude | The second advisor |
-|---|---|---|
-| Run by | Claude Code | The Antigravity CLI (`agy --print`) |
-| Read-only | No tool that writes exists in its session | Its tools for files, commands and MCP servers are denied for the run (`--settings`), which also outranks your allow rules |
-| Finds code | Reads and searches | Reads files by path only, because commands are denied; `ping-expert` attaches the list of files that git tracks, or outside git of the files in the directory |
-| Memory | One session per repository, and branches | None: every ping starts new |
-| Usage | Your Claude usage | The Gemini quota of your Antigravity account, the one your worker uses |
+How the three backends compare:
+
+| | Claude (`claude:`) | Antigravity (`agy:`) | Codex (`codex:`) |
+|---|---|---|---|
+| Run by | Claude Code (`claude -p`) | Antigravity CLI (`agy --print`) | Codex CLI (`codex exec -s read-only`) |
+| Read-only | No tool that writes exists in its session (`--restricted`) | Deny rules (`--settings`) block file writes, commands and MCP servers | Read-only sandbox (`-s read-only`, `approval_policy="never"`, `web_search="disabled"`), isolated temp cwd outside the state dir, `--ignore-user-config`, `--ignore-rules`, `--ephemeral`, `--disable apps/plugins/hooks`, `mcp_servers={}`, and event-stream abort if any non-allowlisted item type appears |
+| Finds code | Reads and searches inside `workdir` | Reads files by path only (tracked file list attached) | Reads and searches via read-only commands (tracked file list attached); note that reads are not restricted to `workdir` |
+| Memory | One persistent session per repository and model, plus branches | None: every ping starts new | None: every ping starts new (`--ephemeral`) |
+| Usage | Your Claude usage | Gemini quota of your Antigravity account | Your Codex usage (`PING_EXPERT_CODEX_FAST=on` uses Codex's fast tier on every ping for faster `max`-effort answers; set `off` to disable) |
+
+Note on Codex advisors and `--ignore-user-config`: ignoring `~/.codex/config.toml` keeps
+user MCP servers, hooks, and plugins out of read-only advisor runs, which also means
+custom Codex `model_provider` or proxy settings in `config.toml` are not loaded for
+Codex advisors.
 
 The Antigravity CLI takes its prompt only as an argument, so `ping-expert` writes the ping
-to a file that only you can read, tells the second advisor to read it, and deletes it
-after the run.
+to a file that only you can read, tells the Antigravity advisor to read it, and deletes it
+after the run. Denied commands and MCP servers keep the Antigravity advisor from pinging
+another advisor in turn; it can still search the web and start Antigravity subagents,
+which run under the same deny rules. Every advisor subprocess also receives
+`PING_EXPERT_IN_ADVISOR=1`, which makes nested `ping-expert` calls refuse to run. All
+advisors' answers are recorded uniformly in `log.jsonl`; only Claude branch answers go
+into `cwd/threads/<thread>.md`.
 
-Denied commands and MCP servers also keep the second advisor from pinging another advisor
-in turn. It can still search the web and start Antigravity subagents; those run under the
-same deny rules. Its answers are in `log.jsonl`, not in the files of the branches.
+Note on parsing: colons (`:`) in `PING_EXPERT_ADVISORS` (and `advisors`) separate the
+backend prefix, model, and optional effort (`claude:<model>[:<effort>]`, `agy:<model>`,
+`codex:<model>[:<effort>]`); duplicate Claude models in one panel are rejected because
+Claude sessions are keyed by model.
 
-Without a network neither of them answers, because both need it.
+Without a network none of them answers, because all need it.
 
-A ping takes as long as the slower of the two. In the one run so far, Gemini 4 Carbon
-(High) took 124 s on a repository of one file, so with `PING_EXPERT_WAIT=150` expect a
-ticket now and then; `expert_reply` collects both opinions.
+A ping takes as long as the slowest active peer (bounded symmetrically by
+`PING_EXPERT_ADVISOR_TIMEOUT` if set, else `PING_EXPERT_TIMEOUT`). With
+`PING_EXPERT_WAIT=150` expect a ticket now and then; `expert_reply` collects all opinions.
 
 ### Branches
 
@@ -534,39 +580,33 @@ they reach the same advisor. Two things about their diffs:
   branch is merged into your checkout, the diff no longer shows that work. Claude can
   still read the files, but is not shown what changed.
 
-## Choose the model and effort
+## Choose the advisors
 
-The primary advisor is Claude Fable 5.2 (`claude-fable-5-2`) at `xhigh` effort unless you
-say otherwise.
+By default the panel has one advisor: `claude:claude-fable-5-2:xhigh`.
 
-- **For every ping**: set `PING_EXPERT_MODEL` and `PING_EXPERT_EFFORT` where you register
-  the server, for example
-  `agy mcp add --env PING_EXPERT_MODEL=opus --env PING_EXPERT_EFFORT=high ping-expert -- ping-expert`.
-- **For one ping**: name them in your request, such as "Ping an expert with opus at high
-  effort about the retry change". The worker passes `model` and `effort` to `ask_expert`.
-  From a shell: `ping-expert ask "..." --model opus --effort high`.
+- **For every ping**: set `PING_EXPERT_ADVISORS` where you register the server (or as a
+  JSON string array in `~/.pi/agent/ping-expert.json`), for example
+  `PING_EXPERT_ADVISORS=claude:claude-fable-5-2:xhigh,agy:gemini-4-carbon-high,codex:gpt-6.3-astra:max`.
+- **For one ping**: name specific advisor(s) in your request, such as "Ping opus at high
+  effort about the retry change" or "Ask only gpt-6.3-astra at max effort". The worker
+  passes `advisors` (e.g. `["claude:opus:high"]`) to `ask_expert`. From a shell:
+  `ping-expert ask "..." --advisors claude:opus:high`.
 
-A model is any alias or full model name that your Claude Code account can use: `fable`,
-`opus`, `sonnet`, `haiku`, or a full name. That includes a Mythos model if your account
-has access to one; give its full model name. If the account cannot use the model, the
-worker gets Claude Code's error message instead of an answer.
+A Claude model is any alias or full model name that your Claude Code account can use:
+`fable`, `opus`, `sonnet`, `haiku`, or a full name (including a Mythos model if your
+account has access). Effort for Claude and Codex advisors is one of `low`, `medium`,
+`high`, `xhigh`, and `max`.
 
-Effort is one of `low`, `medium`, `high`, `xhigh` and `max`.
-
-Each model is its own advisor with its own memory. A ping to `opus` does not see what
-you asked the default model, so a second model gives you an independent opinion.
-An alias and the full name it stands for are the same advisor: `fable` and
-`claude-fable-5-2` share one session. `ping-expert` learns what an alias stands for from
-its first answer. If the full name already had a session by then, that first alias ping
-ran in a session of its own and the advisor does not remember it. Every answer states
-which model and effort produced it.
+Each Claude model keeps its own persistent session and memory per repository. An alias
+and the full name it stands for share one session (`fable` and `claude-fable-5-2`). Every
+answer states which model (and effort, when applicable) produced it.
 
 ## Subagents
 
 A worker can stay the orchestrator and hand pieces of the work to subagents: a second
 coding model that writes the code. The setup this was built for is Gemini 4 Neon as the
-orchestrator, GPT-6.2-Astra as the subagents, and Claude Fable (plus optional Gemini 4
-Carbon) as the advisors.
+orchestrator, GPT-6.3-Astra as the subagents, and Claude Fable (plus optional Gemini 4
+Carbon and read-only GPT-6.3-Astra `max`) as the advisors.
 
 The subagents are run by the Codex CLI (`codex exec`). Codex used to have its own MCP
 server for this, `codex mcp-server`, but removed it in version 0.154.0, so Codex itself
@@ -600,10 +640,10 @@ Subagents are the opposite of the advisor in every respect:
 
 | | Advisor | Subagents |
 |---|---|---|
-| Default model | Claude Fable 5.2 | GPT-6.2-Astra |
+| Default model | Claude Fable 5.2 | GPT-6.3-Astra |
 | Run by | Claude Code | Codex |
 | Can write | No | Yes, in the worker's checkout |
-| How many | One per repository; pings take turns | As many as the worker starts; they run side by side |
+| How many | All configured peers run in parallel per ping; concurrent pings to the same Claude model take turns (or branch) | As many as the worker starts; they run side by side |
 | Memory | One session shared by every thread | One session per subagent; pass `session` to continue it |
 
 What holds, and how firmly:
@@ -619,14 +659,14 @@ What holds, and how firmly:
 
 A subagent is your normal Codex: your `~/.codex/config.toml`, your `AGENTS.md` and the
 MCP servers of Codex all apply. `ping-expert` sets four things over that: the model
-(GPT-6.2-Astra), the effort (`medium`), the sandbox, and Codex's fast mode. Fast mode is
+(GPT-6.3-Astra), the effort (`medium`), the sandbox, and Codex's fast mode. Fast mode is
 on by default: answers come quicker and each one uses more of your Codex usage. Turn it
 off with `PING_EXPERT_SUBAGENT_FAST=off`. A model that has no fast mode ignores the
 setting. A run that takes longer than `PING_EXPERT_TIMEOUT` is
 stopped; the error names the session, so the worker can continue it.
 
 If your agent has no MCP, it does not need `ping-expert` for this: it can run
-`codex exec -m gpt-6.2-astra -s workspace-write "<task>"` in a shell.
+`codex exec -m gpt-6.3-astra -s workspace-write "<task>"` in a shell.
 
 ### While a subagent runs, and when the network drops
 
@@ -671,20 +711,22 @@ them in `~/.pi/agent/ping-expert.json` (shell environment variables take precede
 
 | Variable | Default | Meaning |
 |---|---|---|
-| `PING_EXPERT_MODEL` | `claude-fable-5-2` | Default advisor model: an alias or a full model name. |
-| `PING_EXPERT_EFFORT` | `xhigh` | Default reasoning effort: `low`, `medium`, `high`, `xhigh` or `max`. |
-| `PING_EXPERT_TOOLS` | `Read,Grep,Glob` | Advisor tools. Only `Read`, `Grep`, `Glob`, `WebSearch` and `WebFetch` are accepted. The two web tools cannot change files, but a prompt injection in your code could use them to send code out in a URL. |
-| `PING_EXPERT_SECOND` | not set | Model of [the second advisor](#a-second-advisor), as `agy models` names it, for example `gemini-4-carbon-high`. Not set or `off`: only Claude is asked. |
-| `PING_EXPERT_AGY_BIN` | `agy` | Path of the Antigravity CLI, for the second advisor. |
+| `PING_EXPERT_ADVISORS` | `claude:claude-fable-5-2:xhigh` | Comma-separated (or JSON array in Pi's `ping-expert.json`) [peer advisor panel](#a-second-advisor): `claude:<model>[:<effort>]`, `agy:<model>`, and/or `codex:<model>[:<effort>]`. All active peers run in parallel and return opinions in random order. |
+| `PING_EXPERT_CODEX_FAST` | `on` | Codex's fast mode (`service_tier="fast"`) for read-only Codex advisors: faster answers, more Codex usage on every ping. `off` disables it. |
+| `PING_EXPERT_ADVISOR_TIMEOUT` | `0` (inherit `PING_EXPERT_TIMEOUT`) | Optional symmetric per-advisor deadline in seconds applied equally to every peer advisor (Claude, Antigravity, Codex), keeping `PING_EXPERT_TIMEOUT` long for subagents. `0` inherits `PING_EXPERT_TIMEOUT`. |
+| `PING_EXPERT_TOOLS` | `Read,Grep,Glob` | Claude advisor tools. Only `Read`, `Grep`, `Glob`, `WebSearch` and `WebFetch` are accepted. The two web tools cannot change files, but a prompt injection in your code could use them to send code out in a URL. |
+| `PING_EXPERT_MODEL` / `PING_EXPERT_EFFORT` / `PING_EXPERT_SECOND` | legacy fallback | Used only when `PING_EXPERT_ADVISORS` is unset to compose a peer panel (for backwards compatibility with `0.7.0` configs). |
+| `PING_EXPERT_AGY_BIN` | `agy` | Path of the Antigravity CLI, for `agy:` advisors. |
 | `PING_EXPERT_PROACTIVE` | `on` | `on` tells the worker to ping on its own at the checkpoints. `off` leaves pings to your request. |
 | `PING_EXPERT_WAIT` | `50` (`150` in Pi) | Seconds a tool call blocks before it returns a ticket. Raise it if your client allows long tool calls, and keep it below the client's own limit. |
+| `PING_EXPERT_DIFF_LIMIT` | `80000` | Maximum characters of uncommitted `git status`, stat summary, and prioritized `git diff HEAD` attached inline to one ping (positive integer). When a diff exceeds this limit, a temporary full-diff spill file (whole chunks up to 2 MB; raw diffs over 10 MB fall back to `--stat` only) with line ranges is provided to each advisor for that turn. |
 | `PING_EXPERT_TIMEOUT` | `1800` | Seconds before one advisor call or one subagent run is abandoned. `0` means no limit. |
 | `PING_EXPERT_SCOPE` | per repository, or per directory outside git | Name of the advisor to use. Set one value everywhere to share a single advisor across repositories. |
 | `PING_EXPERT_THREAD` | random | Label for this worker thread in the advisor's view. A label alone starts no [branch](#branches). |
 | `PING_EXPERT_HOME` | `~/.local/state/ping-expert` | Where sessions and logs are kept. Set to `~/.local/state/ping-claude` to keep sessions from an older `ping-claude` install. |
 | `PING_EXPERT_CLAUDE_BIN` | `claude` | Path of the Claude Code CLI. |
 | `PING_EXPERT_SUBAGENTS` | `off` | `on` adds the two subagent tools. |
-| `PING_EXPERT_SUBAGENT_MODEL` | `gpt-6.2-astra` | Default subagent model: any model your Codex account can use. |
+| `PING_EXPERT_SUBAGENT_MODEL` | `gpt-6.3-astra` | Default subagent model: any model your Codex account can use. |
 | `PING_EXPERT_SUBAGENT_EFFORT` | `medium` | Default subagent effort: `low`, `medium`, `high`, `xhigh`, `max` or `ultra`. |
 | `PING_EXPERT_SUBAGENT_FAST` | `on` | Codex's fast mode for subagents: quicker, and more usage per answer. `off` leaves the speed to your Codex configuration. |
 | `PING_EXPERT_CODEX_BIN` | `codex` | Path of the Codex CLI. |
@@ -713,18 +755,31 @@ where the advisors' raw output is kept. The directory is readable by your user o
 
 Each agent session starts its own `ping-expert` process. A ping does this:
 
-1. Find the advisor for the worker's repository (`git rev-parse --git-common-dir`, so
-   all worktrees map to the same one). Outside git, the directory itself is the key.
-2. Take that advisor's file lock. Other pings wait here. A ping that names its thread
-   takes the lock of its own branch instead.
-3. Run `claude -p --resume <session>` from a neutral directory, with the chosen model
-   and effort, read-only tools, no MCP servers, no user settings or skills
-   (`--restricted --disable-slash-commands`), and `--add-dir <the worker's checkout>`.
-   The first ping of a branch adds `--fork-session`, which copies the shared session. It
-   holds the shared advisor's lock together with other such pings while it does.
-4. Return the answer to the worker, followed by the overrule-and-rewrite rule.
+1. Resolve the configured peer panel (`PING_EXPERT_ADVISORS`, or legacy `MODEL`/`EFFORT`
+   + `SECOND`), skip any peer in the same model family as `caller_model` (unless explicit
+   `advisors` were passed), and compute the repository scope
+   (`git rev-parse --git-common-dir`, so all worktrees share it; outside git, the
+   directory itself is the key).
+2. Run `git status --short` and a single prioritized `git diff HEAD` (capped at
+   `PING_EXPERT_DIFF_LIMIT`, with a temporary per-invocation full-diff file when truncated)
+   once for the checkout and launch every active peer advisor concurrently in parallel
+   threads (with `PING_EXPERT_IN_ADVISOR=1` and `PING_EXPERT_SUBAGENTS=off` to prevent
+   recursion).
+3. Each peer runs under its backend's read-only guardrails:
+   - `claude:` acquires its per-model (or per-model/per-thread branch) file lock under a
+     shared repo lock and runs `claude -p --resume <session>` from a neutral directory
+     with `--restricted --disable-slash-commands --add-dir <workdir>` (forking the shared
+     session on a branch's first ping).
+   - `agy:` runs `agy --print` from a neutral directory with `--settings` deny rules for
+     writes, commands, and MCP servers.
+   - `codex:` runs `codex exec -s read-only` from an isolated temp directory outside the
+     state dir with `--ignore-user-config --ignore-rules --ephemeral --disable apps/plugins/hooks`,
+     `mcp_servers={}`, `web_search="disabled"`, and an event-stream item allowlist.
+4. Shuffle surviving opinions into random order (recording `order_seed` in `log.jsonl`)
+   and return them with the equal-standing overrule-and-rewrite contract, plus uniform
+   notes for any failed or skipped peers.
 
-If the stored session no longer exists, the next ping starts a new one.
+If a stored Claude session no longer exists, the next ping starts a new one.
 
 ## Development
 

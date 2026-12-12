@@ -10,6 +10,7 @@ that fails, such as the one the real CLI prints when the network is gone.
 """
 import json
 import os
+import re
 import sys
 import time
 
@@ -61,8 +62,21 @@ if new:
 
 time.sleep(float(os.environ.get("FAKE_SLEEP", "0")))
 
+spill_match = re.search(r"Full diff saved for this ping only \(removed after this turn\): (.+)", prompt)
+spill_info = None
+if spill_match:
+    sp = spill_match.group(1).strip()
+    if os.path.isfile(sp):
+        with open(sp, "rb") as sf:
+            spill_text = sf.read().decode("utf-8", errors="replace")
+        spill_info = {"path": sp, "exists": True, "mode": oct(os.stat(sp).st_mode & 0o777), "text": spill_text}
+    else:
+        spill_info = {"path": sp, "exists": False}
+
 with open(os.environ["FAKE_LOG"], "a") as f:
     f.write(json.dumps({"args": args, "prompt": prompt, "cwd": os.getcwd(),
+                        "in_advisor": os.environ.get("PING_EXPERT_IN_ADVISOR"),
+                        "spill": spill_info,
                         "start": started, "end": time.time()}) + "\n")
 
 question = prompt.split("Question:\n", 1)[-1].splitlines()[0]
