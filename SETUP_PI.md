@@ -68,7 +68,7 @@ Run `pi --version`, `python3 --version`, and `claude --version`.
   run this setup again. Note that Pi's Anthropic OAuth plugin does **not** replace the
   signed-in `claude` CLI that `ping-expert`'s read-only advisor runs.
 
-Only if the user asked for a multi-advisor panel in `PING_EXPERT_ADVISORS` (for example
+Only if the user asked for a panel using other backends (for example
 `["claude:claude-fable-5-2:xhigh", "agy:gemini-4-carbon-high", "codex:gpt-6.3-astra:max"]`):
 
 - For each `agy:<model>` entry: check `command -v agy`, and if present verify the model
@@ -118,8 +118,8 @@ and note that in Step 10).
 
 If `$AGENT_DIR/mcp.json` exists, inspect it for any `ping-expert` or legacy `ping-claude`
 server entry. Do **not** edit `mcp.json` automatically: a `ping-expert` entry in
-`mcp.json` overrides `pi/extension.ts` and causes `$AGENT_DIR/ping-expert.json` to be
-ignored. Record any matching entry and report it in Step 10.
+`mcp.json` overrides the extension's registration and its environment settings.
+Python still reads the `repos` map directly. Record any matching entry and report it in Step 10.
 
 ### 4. Configure `$AGENT_DIR/ping-expert.json` (only if non-default settings are needed)
 
@@ -127,7 +127,14 @@ ignored. Record any matching entry and report it in Step 10.
 `PING_EXPERT_SUBAGENTS` to `off`. Do not create `$AGENT_DIR/ping-expert.json` unless a
 non-default value is actually needed:
 
-- **Peer advisor panel**: only if the user asked for a multi-advisor panel and Step 1
+- For a **repository-specific panel**, after verifying the requested models and backing
+  up the user file as described below, run
+  `python3 "$REPO_DIR/ping_expert.py" set-advisors <specs> --workdir <checkout>`.
+  Verify the [repository setting](README.md#choose-the-advisors) with
+  `python3 "$REPO_DIR/ping_expert.py" status --workdir <checkout>`.
+  This updates the `repos` map shared with other clients. If `PING_EXPERT_CONFIG` is
+  set, that file holds the map.
+- **Global peer advisor panel**: only if the user asked for a global panel and Step 1
   verified the requested CLIs/models, set `"PING_EXPERT_ADVISORS"` (as a JSON string
   array, for example
   `["claude:claude-fable-5-2:xhigh", "agy:gemini-4-carbon-high", "codex:gpt-6.3-astra:max"]`,
@@ -401,9 +408,8 @@ Run:
    python3 "$REPO_DIR/ping_expert.py" status
    ```
 
-   *(Note: shell `status` reads shell environment variables, not `$AGENT_DIR/ping-expert.json`,
-   so showing only the default `claude:claude-fable-5-2:xhigh` in shell output is expected
-   when `PING_EXPERT_ADVISORS` is configured in `ping-expert.json`.)*
+   Shell `status` and Pi both read `repos` and top-level default advisors from
+   `$AGENT_DIR/ping-expert.json` (with explicit shell environment variables taking precedence).
 
 4. Non-interactive provider auth readiness (never read or print secrets):
 

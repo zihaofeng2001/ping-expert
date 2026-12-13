@@ -33,8 +33,10 @@
   `Gemini 4 Carbon (High)` or `Gemini 4 Neon (XHigh)`), pass it in `caller_model` (or
   `--caller-model` from a shell) so any configured advisor from the same model family is
   skipped; otherwise leave it out. Do not retry a proactive checkpoint ping if all
-  configured advisors match your model family. Leave `advisors` (and `--advisors`) out
-  unless I name specific advisor(s) for a ping.
+  configured advisors match your model family. Leave `advisors` and `exclude` (and
+  `--advisors`/`--exclude`) out unless I name specific advisor(s) to include or omit
+  (short names like `["opus"]` or `["fable:max"]` inherit the repository's configured
+  version and effort; `exclude: ["astra"]` omits an advisor from the repository panel).
 - When you pinged on your own, say so in your report: what you asked, which advisors agreed
   on what, each advisor's distinct points by model name, and what you adopted or rejected and
   why.

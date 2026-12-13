@@ -16,8 +16,10 @@ sandbox. Subagents are the opposite of the advisors: many, parallel, and able
 to write.
 """
 import argparse
+import collections
 import hashlib
 import json
+import math
 import os
 import random
 import re
@@ -39,7 +41,7 @@ THREAD_LOCKS = {}  # stands in for flock where there is none
 RUNNING = set()  # Claude and Codex processes this process is waiting for
 STOPPING = threading.Event()
 
-__version__ = "0.8.0"
+__version__ = "0.9.0"
 
 READ_ONLY_TOOLS = ("Read", "Grep", "Glob", "WebSearch", "WebFetch")
 PROTOCOL_VERSIONS = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")
@@ -91,6 +93,15 @@ TEST_DIRS = frozenset({"test", "tests", "__tests__", "spec", "specs", "fixtures"
 TEST_NAME_RE = re.compile(r"^(?:test_.*|.*(?:_test|\.test|\.spec|Test|Spec)\.[^.]+)$")
 MODEL_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:\[\]-]{0,99}$")
 SIMPLE_MODEL_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._\[\]-]{0,99}$")
+GIT_LOCAL_ENV_VARS = frozenset({
+    "GIT_DIR", "GIT_WORK_TREE", "GIT_IMPLICIT_WORK_TREE",
+    "GIT_COMMON_DIR", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY",
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_NAMESPACE",
+    "GIT_PREFIX", "GIT_SUPER_PREFIX", "GIT_QUARANTINE_PATH",
+    "GIT_GRAFT_FILE", "GIT_SHALLOW_FILE", "GIT_NO_REPLACE_OBJECTS",
+    "GIT_REPLACE_REF_BASE", "GIT_CONFIG", "GIT_CONFIG_PARAMETERS",
+    "GIT_CONFIG_COUNT",
+})
 ADVISOR_MAX = 8  # cap on peer advisors in one panel
 ADVISOR_BACKENDS = ("claude", "agy", "codex")
 CODEX_ADVISOR_ALLOWED_ITEMS = frozenset({
@@ -220,9 +231,9 @@ ASK_DESCRIPTION = (
     "name each specific risk it raised and say why that risk does not hold. "
     "Pass your own model name in caller_model only when your CLI or system prompt states it, so "
     "any configured advisor in the same model family is skipped (do not retry a proactive "
-    "checkpoint ping if all configured advisors match your model family). Leave advisors out "
-    "unless the user names specific advisor(s). If the advisors need longer than this call can "
-    "wait, you get a ticket: call expert_reply to collect the answer."
+    "checkpoint ping if all configured advisors match your model family). Leave advisors and "
+    "exclude out unless the user names specific advisor(s) to include or omit. If the advisors "
+    "need longer than this call can wait, you get a ticket: call expert_reply to collect the answer."
 )
 
 REPLY_DESCRIPTION = (
@@ -230,6 +241,13 @@ REPLY_DESCRIPTION = (
     "Without a ticket it returns the most recent question asked from this thread. "
     "The same rules apply to the answer: it is advice, you may overrule it, and you "
     "rewrite it in your own words before the user sees it."
+)
+
+STATUS_DESCRIPTION = (
+    "Show the active advisor panel, config source, repository scope, and stored Claude sessions "
+    "for workdir (read-only). Call when the user asks which advisors are configured or wants "
+    "session status; for normal targeted pings or exclusions, pass shorthand names in advisors "
+    "or exclude directly to ask_expert instead."
 )
 
 SUBAGENT_DESCRIPTION = (
@@ -312,9 +330,19 @@ TOOLS = [
                 "advisors": {
                     "type": "array",
                     "items": {"type": "string"},
-                    "description": "Optional list of advisor specs for this ping (for example "
-                    '["claude:opus:high"] or ["codex:gpt-6.3-astra:max"]), only when the user names '
-                    "specific advisor(s). Leave out to ask all configured peer advisors in parallel.",
+                    "description": "Optional list of advisor selectors for this ping, only when the user names "
+                    "specific advisor(s). Short names like [\"opus\"], [\"fable:max\"], or [\"claude:opus\"] "
+                    "inherit the repository's configured version and effort (unless effort is overridden). "
+                    "Pass an explicit backend:model spec (for example [\"claude:sonnet:high\"] or "
+                    "[\"codex:gpt-6.3-astra:max\"]) for a one-off advisor not in the repository panel. "
+                    "Leave out to ask all configured peer advisors in parallel.",
+                },
+                "exclude": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Optional list of advisor names or backends to omit from the repository's "
+                    "configured panel for this ping (for example [\"astra\"] or [\"codex\"]). Remaining "
+                    "advisors keep automatic same-family skipping. Do not combine with advisors.",
                 },
                 "caller_model": {
                     "type": "string",
@@ -339,6 +367,25 @@ TOOLS = [
                 "ticket": {"type": "string", "description": "Ticket returned by ask_expert."},
                 "wait_seconds": {"type": "integer", "description": "How long to block for the answer."},
             },
+        },
+    },
+    {
+        "name": "expert_status",
+        "description": STATUS_DESCRIPTION,
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "workdir": {
+                    "type": "string",
+                    "description": "Absolute path of the checkout or worktree to inspect.",
+                },
+                "caller_model": {
+                    "type": "string",
+                    "description": "Optional caller model name to preview which advisors would be "
+                    "skipped as same model family.",
+                },
+            },
+            "required": ["workdir"],
         },
     },
 ]
@@ -468,7 +515,18 @@ def proactive():
 
 
 def ask_description():
+    # Validate explicit environment panel settings at startup so broken MCP env fails fast,
+    # then prefer the merged user-file defaults for display without crashing serve on a bad file.
     panel = configured_advisors()
+    if not (os.environ.get("PING_EXPERT_ADVISORS") or "").strip():
+        try:
+            path = repo_config_path()
+            config = read_user_config(path)
+            merged, _ = _merged_default_panel(config, path)
+            if merged is not None:
+                panel = merged
+        except AdvisorError:
+            pass
     if len(panel) == 1:
         spec = panel[0]
         panel_note = (
@@ -482,6 +540,8 @@ def ask_description():
             "returned in random order with equal standing): %s. Call this when the user asks you "
             "to ping an expert, ping Claude, or wants a second opinion. " % (len(panel), names)
         )
+    panel_note = ("Each call selects advisors for the repository containing workdir before "
+                  "applying caller_model. These defaults apply only to unmapped repositories. " + panel_note)
     return ASK_DESCRIPTION % (panel_note, CHECKPOINTS if proactive() else "")
 
 
@@ -552,11 +612,21 @@ def validate_advisor_list(specs, source="PING_EXPERT_ADVISORS"):
             raise AdvisorError("%s lists duplicate advisor %r" % (source, entry["spec"]))
         seen.add(key)
         if entry["backend"] == "claude":
-            if entry["model"] in claude_models:
+            base_model = entry["model"].split("[", 1)[0]
+            if base_model in claude_models:
                 raise AdvisorError("%s lists Claude model %r more than once (Claude sessions are keyed by model)"
-                                   % (source, entry["model"]))
-            claude_models.add(entry["model"])
+                                   % (source, base_model))
+            claude_models.add(base_model)
     return specs
+
+
+def parse_panel(value, source):
+    """The same spec and panel rules apply to defaults, repository settings and one-off overrides."""
+    if isinstance(value, str):
+        value = value.split(",")
+    if not isinstance(value, (list, tuple)) or not all(isinstance(item, str) for item in value):
+        raise AdvisorError("%s must be an array of strings or comma-separated advisor specs." % source)
+    return validate_advisor_list([parse_advisor_spec(item, source=source) for item in value], source)
 
 
 def configured_advisors():
@@ -565,9 +635,7 @@ def configured_advisors():
     if raw:
         if raw.lower() in ("off", "0", "false", "no"):
             raise AdvisorError("PING_EXPERT_ADVISORS must list at least one advisor (got %r)" % raw)
-        specs = [parse_advisor_spec(tok, allow_bare_agy=False, source="PING_EXPERT_ADVISORS")
-                 for tok in raw.split(",")]
-        return validate_advisor_list(specs, "PING_EXPERT_ADVISORS")
+        return parse_panel(raw, "PING_EXPERT_ADVISORS")
 
     # Legacy fallback when PING_EXPERT_ADVISORS is unset: compose peer panel from MODEL/EFFORT + SECOND.
     legacy_claude = parse_advisor_spec(
@@ -596,26 +664,189 @@ def advisor_timeout():
     return overall, "PING_EXPERT_TIMEOUT"
 
 
-def resolve_ping_advisors(configured, advisors=None, model=None, effort=None, skip_second=False):
-    """Resolve the peer list for one ping and whether it was explicitly overridden by the caller."""
+def _split_tokens(value, source):
+    if isinstance(value, str):
+        items = value.split(",")
+    elif isinstance(value, (list, tuple)) and all(isinstance(item, str) for item in value):
+        items = list(value)
+    else:
+        raise AdvisorError("%s must be an array of strings or comma-separated advisor names." % source)
+    if not items:
+        raise AdvisorError("%s must name at least one advisor." % source)
+    return items
+
+
+def _model_words(text):
+    return re.findall(r"[a-z0-9]+", str(text or "").lower())
+
+
+def _is_token_subsequence(needle, haystack):
+    if not needle:
+        return False
+    it = iter(haystack)
+    return all(tok in it for tok in needle)
+
+
+def parse_selector_token(token, source="advisors"):
+    """Parse one per-call selector: '[backend:]name[:effort]' or bare backend ('claude', 'agy', 'codex')."""
+    raw = str(token or "").strip()
+    if not raw or raw.lower() in ("off", "0", "false", "no"):
+        raise AdvisorError("%s contains an empty or off entry (got %r)" % (source, token))
+    backend = None
+    body = raw
+    if ":" in raw:
+        head, rest = raw.split(":", 1)
+        if head.lower() in ADVISOR_BACKENDS:
+            backend = head.lower()
+            body = rest
+    elif raw.lower() in ADVISOR_BACKENDS:
+        return {"raw": raw, "backend": raw.lower(), "name": None, "effort": None}
+
+    if not body:
+        raise AdvisorError("%s entry is missing a model name (got %r)" % (source, raw))
+
+    effort = None
+    if ":" in body:
+        head, tail = body.rsplit(":", 1)
+        if tail.lower() in EFFORTS:
+            name, effort = head, tail.lower()
+        elif backend == "claude" and tail.isdigit():
+            name, effort = body, None
+        else:
+            raise AdvisorError("%s effort must be one of %s (got %r in %r)" % (
+                source, ", ".join(EFFORTS), tail, raw))
+    else:
+        name = body
+
+    if not name or name.lower() in EFFORTS:
+        raise AdvisorError("%s entry must name a model, not just an effort (got %r)" % (source, raw))
+    if backend == "agy":
+        if effort is not None:
+            raise AdvisorError("%s Antigravity advisor does not accept an effort override (got %r)" % (source, raw))
+        if ":" in name or not SIMPLE_MODEL_NAME.match(name):
+            raise AdvisorError("%s Antigravity model is invalid (got %r)" % (source, raw))
+    elif backend == "claude":
+        if not MODEL_NAME.match(name):
+            raise AdvisorError("%s claude model is invalid (got %r)" % (source, raw))
+    else:
+        if ":" in name or not SIMPLE_MODEL_NAME.match(name):
+            raise AdvisorError("%s model selector is invalid (got %r)" % (source, raw))
+    return {"raw": raw, "backend": backend, "name": name, "effort": effort}
+
+
+def match_configured_advisors(configured, backend, name):
+    """Match a selector against configured repository advisors.
+    Exact model match always wins. Explicit backend + versioned model IDs require an exact match so
+    ad-hoc specs like codex:gpt-6.3 or claude:claude-opus-4-6 are never hijacked to configured
+    variants (e.g. gpt-6.3-astra or claude-opus-4-6[1m])."""
+    candidates = [entry for entry in configured if backend is None or entry["backend"] == backend]
+    if name is None:
+        return candidates
+    exact = [entry for entry in candidates if entry["model"].lower() == name.lower()]
+    if exact:
+        return exact
+    _, req_versions, req_specific = model_family(name)
+    if backend is not None and req_versions:
+        return []
+    req_words = _model_words(name)
+    matched = []
+    for entry in candidates:
+        if not _is_token_subsequence(req_words, _model_words(entry["model"])):
+            continue
+        if req_versions and req_specific != model_family(entry["model"])[2]:
+            continue
+        matched.append(entry)
+    return matched
+
+
+def _is_empty_selector_arg(value):
+    if value is None:
+        return True
+    if isinstance(value, str):
+        return not value.strip()
+    if isinstance(value, (list, tuple)):
+        return len(value) == 0
+    return False
+
+
+def resolve_ping_advisors(configured, advisors=None, exclude=None, model=None, effort=None,
+                          skip_second=False, default_effort=None):
+    """Resolve the peer list for one ping and whether it was explicitly named by the caller."""
     skip = skip_second is True or (isinstance(skip_second, str) and skip_second.strip().lower() == "true")
     has_legacy = bool(str(model or "").strip() or str(effort or "").strip() or skip)
+    if _is_empty_selector_arg(exclude):
+        exclude = None
+    if advisors is not None and exclude is not None:
+        raise AdvisorError("Do not mix advisors with exclude; pass advisors to pick specific advisor(s) "
+                           "or exclude to omit advisor(s) from the repository panel.")
+    if (advisors is not None or exclude is not None) and has_legacy:
+        raise AdvisorError("Do not mix advisors or exclude with legacy model, effort, or skip_second arguments.")
+
+    panel_list = ", ".join(entry["spec"] for entry in configured)
+    fallback_effort = default_effort if default_effort is not None else advisor_effort()
+
+    if exclude is not None:
+        tokens = _split_tokens(exclude, "exclude")
+        excluded_specs = set()
+        for tok in tokens:
+            sel = parse_selector_token(tok, source="exclude")
+            if sel["effort"] is not None:
+                raise AdvisorError("exclude entries cannot specify an effort (got %r)" % sel["raw"])
+            matches = match_configured_advisors(configured, sel["backend"], sel["name"])
+            if not matches:
+                raise AdvisorError("Excluded advisor %r did not match any configured advisor for this "
+                                   "repository (%s)." % (sel["raw"], panel_list))
+            if len(matches) > 1 and sel["name"] is not None:
+                raise AdvisorError("Excluded advisor %r is ambiguous; matches: %s. Name one more specifically." % (
+                    sel["raw"], ", ".join(m["spec"] for m in matches)))
+            for match in matches:
+                excluded_specs.add(match["spec"])
+        remaining = [entry for entry in configured if entry["spec"] not in excluded_specs]
+        if not remaining:
+            raise AdvisorError("All configured advisors for this repository (%s) were excluded." % panel_list)
+        return remaining, False
+
     if advisors is not None:
-        if has_legacy:
-            raise AdvisorError("Do not mix advisors with legacy model, effort, or skip_second arguments.")
-        if isinstance(advisors, str):
-            raw_list = [tok for tok in advisors.split(",")]
-        elif isinstance(advisors, (list, tuple)):
-            raw_list = list(advisors)
-        else:
-            raise AdvisorError("advisors must be a list of advisor specs (got %r)" % (advisors,))
-        if not raw_list:
-            raise AdvisorError("advisors must contain at least one advisor spec.")
-        for item in raw_list:
-            if not isinstance(item, str):
-                raise AdvisorError("advisors entries must be strings (got %r)" % (item,))
-        specs = [parse_advisor_spec(tok, allow_bare_agy=False, source="advisors") for tok in raw_list]
-        return validate_advisor_list(specs, "advisors"), True
+        tokens = _split_tokens(advisors, "advisors")
+        resolved = []
+        for tok in tokens:
+            sel = parse_selector_token(tok, source="advisors")
+            matches = match_configured_advisors(configured, sel["backend"], sel["name"])
+            if sel["name"] is None:
+                if not matches:
+                    raise AdvisorError("No %s advisor is configured for this repository (%s)." % (
+                        sel["backend"], panel_list))
+                resolved.extend(matches)
+            elif len(matches) == 1:
+                entry = matches[0]
+                if sel["effort"] is not None:
+                    if entry["backend"] == "agy":
+                        raise AdvisorError("Antigravity advisor %r does not accept an effort override (got %r)." % (
+                            entry["model"], sel["raw"]))
+                    resolved.append(parse_advisor_spec(
+                        "%s:%s:%s" % (entry["backend"], entry["model"], sel["effort"]),
+                        source="advisors",
+                    ))
+                else:
+                    resolved.append(entry)
+            elif len(matches) > 1:
+                raise AdvisorError("Advisor selector %r is ambiguous; matches multiple configured advisors: %s. "
+                                   "Name one more specifically." % (
+                                       sel["raw"], ", ".join(m["spec"] for m in matches)))
+            else:
+                if sel["backend"] is None:
+                    raise AdvisorError("Advisor %r did not match any configured advisor for this repository (%s). "
+                                       "Pass an explicit backend:model spec (for example claude:%s) for a one-off "
+                                       "advisor outside the repository panel." % (sel["raw"], panel_list, sel["name"]))
+                if sel["backend"] == "agy":
+                    resolved.append(parse_advisor_spec("agy:%s" % sel["name"], source="advisors"))
+                else:
+                    eff = sel["effort"] or fallback_effort
+                    resolved.append(parse_advisor_spec(
+                        "%s:%s:%s" % (sel["backend"], sel["name"], eff),
+                        source="advisors",
+                    ))
+        return validate_advisor_list(resolved, "advisors"), True
 
     if not has_legacy:
         return list(configured), False
@@ -638,7 +869,7 @@ def resolve_ping_advisors(configured, advisors=None, model=None, effort=None, sk
                                           allow_bare_agy=False, source="model")
             return [spec], True
         m = advisor_model(req_model)
-        eff = req_effort or advisor_effort()
+        eff = req_effort or fallback_effort
         return [parse_advisor_spec("claude:%s:%s" % (m, eff), allow_bare_agy=False, source="model")], True
     if req_effort:
         updated = []
@@ -704,31 +935,322 @@ def subagent_settings(model=None, effort=None):
     return model, effort, switch("SUBAGENT_FAST", "on")
 
 
+def clean_git_env(base=None, extra=None):
+    """Strip repo-binding GIT_* env vars (keeping GIT_CEILING_DIRECTORIES) so outer git hooks
+    or exported GIT_DIR/GIT_WORK_TREE never redirect git calls away from workdir."""
+    source = os.environ if base is None else base
+    merged = {k: v for k, v in source.items() if k not in GIT_LOCAL_ENV_VARS}
+    if extra:
+        merged.update(extra)
+    return merged
+
+
 def git_env():
-    """Environment for read-only git calls so they never contend on .git/index.lock."""
-    return dict(os.environ, GIT_OPTIONAL_LOCKS="0")
+    """Environment for read-only git calls so they never contend on .git/index.lock or read the wrong repo."""
+    return clean_git_env(extra={"GIT_OPTIONAL_LOCKS": "0"})
 
 
-def repo_scope(workdir):
-    """One advisor per git repository (all of its worktrees share it), else one per directory."""
-    forced = os.environ.get("PING_EXPERT_SCOPE")
-    if forced:
-        return re.sub(r"[^A-Za-z0-9._-]+", "-", forced)[:60] or "global"
-    root = workdir  # outside git, unrelated directories must not share a memory
+def normalize_workdir(workdir):
+    """Expand a leading ~ and resolve symlinks for a workdir path."""
+    return os.path.realpath(os.path.expanduser(str(workdir)))
+
+
+def _git_ceiling_dirs():
+    raw = os.environ.get("GIT_CEILING_DIRECTORIES") or ""
+    ceilings = set()
+    for item in raw.split(os.pathsep):
+        item = item.strip()
+        if item and os.path.isabs(item):
+            ceilings.add(os.path.realpath(item))
+    return ceilings
+
+
+def _looks_like_bare_git_dir(directory):
+    return (os.path.isfile(os.path.join(directory, "HEAD"))
+            and os.path.isdir(os.path.join(directory, "objects"))
+            and os.path.isdir(os.path.join(directory, "refs")))
+
+
+def _find_git_marker_in_ancestors(start):
+    """Return the nearest .git entry or bare repo marker in start or its ancestors (up to GIT_CEILING_DIRECTORIES)."""
+    ceilings = _git_ceiling_dirs()
+    cur = os.path.realpath(start)
+    while True:
+        dot_git = os.path.join(cur, ".git")
+        if os.path.lexists(dot_git):
+            return dot_git
+        if _looks_like_bare_git_dir(cur):
+            return cur
+        parent = os.path.dirname(cur)
+        if parent == cur or parent in ceilings:
+            return None
+        cur = parent
+
+
+def _repo_identity_parts(workdir):
+    """Return (checkout, scope, git_root) shared across subdirectories and linked worktrees."""
+    checkout = root = normalize_workdir(workdir)  # outside git, use the exact directory
+    if not os.path.isdir(checkout):
+        raise AdvisorError("workdir is not a directory: %s" % checkout)
+    git_failure = None
+    out = None
     try:
         out = subprocess.run(
-            ["git", "-C", workdir, "rev-parse", "--git-common-dir"],
-            capture_output=True, text=True, timeout=10, env=git_env(),
+            ["git", "-C", checkout, "rev-parse", "--git-common-dir"],
+            capture_output=True, text=True, encoding="utf-8", errors="replace",
+            timeout=10, env=git_env(),
         )
-        if out.returncode == 0 and out.stdout.strip():
-            root = os.path.realpath(os.path.join(workdir, out.stdout.strip()))
-    except (OSError, subprocess.TimeoutExpired):
-        pass
+    except subprocess.TimeoutExpired:
+        git_failure = "git timed out"
+    except OSError as e:
+        git_failure = str(e)
+    git_root = None
+    if out is not None:
+        common = out.stdout.rstrip("\r\n")
+        if out.returncode == 0 and common:
+            root = git_root = os.path.realpath(os.path.join(checkout, common))
+            if os.path.basename(root) == ".git":
+                checkout = os.path.dirname(root)
+            else:
+                # Bare repos and --separate-git-dir layouts share root across all linked worktrees.
+                checkout = root
+                try:
+                    wt_out = subprocess.run(
+                        ["git", "--git-dir", root, "config", "--get", "core.worktree"],
+                        capture_output=True, text=True, encoding="utf-8", errors="replace",
+                        timeout=5, env=git_env(),
+                    )
+                    wt_raw = wt_out.stdout.rstrip("\r\n") if wt_out.returncode == 0 else ""
+                    if wt_raw:
+                        wt_path = os.path.realpath(os.path.join(root, wt_raw))
+                        if os.path.isdir(wt_path):
+                            checkout = wt_path
+                except (OSError, subprocess.TimeoutExpired):
+                    pass
+        else:
+            stderr = (out.stderr or "").strip()
+            git_failure = stderr or ("git exited %d" % out.returncode)
+    if git_failure is not None:
+        # Fail closed when a git marker exists (e.g. corrupt .git, dubious ownership, timeout inside a repo);
+        # directories genuinely outside any git repository fall back cleanly without depending on git locale.
+        marker = _find_git_marker_in_ancestors(checkout)
+        if marker:
+            raise AdvisorError("Could not identify git repository for %s (found %s): %s" % (
+                checkout, marker, git_failure))
+    forced = os.environ.get("PING_EXPERT_SCOPE")
+    if forced:
+        return checkout, re.sub(r"[^A-Za-z0-9._-]+", "-", forced)[:60] or "global", git_root
     name = os.path.basename(root)
     if name == ".git":
         name = os.path.basename(os.path.dirname(root))
     name = re.sub(r"[^A-Za-z0-9._-]+", "-", name)[:40] or "repo"
-    return "%s-%s" % (name, hashlib.sha1(root.encode("utf-8")).hexdigest()[:8])
+    return checkout, "%s-%s" % (name, hashlib.sha1(root.encode("utf-8")).hexdigest()[:8]), git_root
+
+
+def repo_identity(workdir):
+    """Return the main checkout path (or shared git common dir) and session scope."""
+    checkout, scope, _ = _repo_identity_parts(workdir)
+    return checkout, scope
+
+
+def repo_scope(workdir):
+    return repo_identity(workdir)[1]
+
+
+def repo_config_path():
+    """Only read user settings. Never search workdir or its parents for config files."""
+    agent_dir = os.environ.get("PI_CODING_AGENT_DIR", "").strip() or "~/.pi/agent"
+    custom = env("CONFIG", "").strip()
+    path = os.path.expanduser(custom or os.path.join(agent_dir, "ping-expert.json"))
+    if not os.path.isabs(path):
+        raise AdvisorError("%s must be an absolute path or start with ~/" %
+                           ("PING_EXPERT_CONFIG" if custom else "PI_CODING_AGENT_DIR"))
+    return os.path.realpath(path)
+
+
+def read_user_config(path, create=False):
+    try:
+        with open(path, encoding="utf-8") as f:
+            config = json.load(f)
+    except FileNotFoundError:
+        if not create and env("CONFIG", "").strip():
+            raise AdvisorError("PING_EXPERT_CONFIG file does not exist: %s" % path)
+        config = {}
+    except (OSError, ValueError) as e:
+        raise AdvisorError("Cannot read repository settings from %s: %s" % (path, e))
+    if not isinstance(config, dict):
+        raise AdvisorError("%s must be a JSON object with an optional 'repos' object." % path)
+    if "repos" not in config or config["repos"] is None:
+        if create:
+            config["repos"] = {}
+    elif not isinstance(config["repos"], dict):
+        raise AdvisorError("%s must be a JSON object with an optional 'repos' object." % path)
+    return config
+
+
+read_repo_config = read_user_config
+
+
+def _coerce_file_scalar(value, key, path):
+    if value is None:
+        return None
+    if isinstance(value, bool):
+        return "on" if value else "off"
+    if isinstance(value, (int, float)) and math.isfinite(value):
+        return str(value)
+    if isinstance(value, str):
+        trimmed = value.strip()
+        return trimmed or None
+    raise AdvisorError("%s %s must be a string, number, or boolean." % (path, key))
+
+
+def _merged_default_effort(config, path):
+    """Effective default effort merging process env over user config file."""
+    env_effort = (os.environ.get("PING_EXPERT_EFFORT") or "").strip()
+    if env_effort:
+        return advisor_effort(env_effort)
+    file_effort = _coerce_file_scalar(config.get("PING_EXPERT_EFFORT"), "PING_EXPERT_EFFORT", path)
+    if file_effort:
+        return advisor_effort(file_effort)
+    return DEFAULT_EFFORT
+
+
+def _merged_default_panel(config, path):
+    """Merge panel keys per key (env over user file), then apply PING_EXPERT_ADVISORS > legacy."""
+    env_advisors = (os.environ.get("PING_EXPERT_ADVISORS") or "").strip()
+    if env_advisors:
+        if env_advisors.lower() in ("off", "0", "false", "no"):
+            raise AdvisorError("PING_EXPERT_ADVISORS must list at least one advisor (got %r)" % env_advisors)
+        return parse_panel(env_advisors, "PING_EXPERT_ADVISORS"), "PING_EXPERT_ADVISORS (no match in %s)" % path
+
+    if "PING_EXPERT_ADVISORS" in config and config["PING_EXPERT_ADVISORS"] is not None:
+        raw = config["PING_EXPERT_ADVISORS"]
+        source = "%s PING_EXPERT_ADVISORS" % path
+        if isinstance(raw, str):
+            trimmed = raw.strip()
+            if trimmed:
+                if trimmed.lower() in ("off", "0", "false", "no"):
+                    raise AdvisorError("%s must list at least one advisor (got %r)" % (source, raw))
+                return parse_panel(trimmed, source), "%s (no repo match)" % source
+        elif isinstance(raw, list):
+            for entry in raw:
+                if not isinstance(entry, str) or "," in entry:
+                    raise AdvisorError("%s array entries must be single advisor specs without commas." % source)
+            return parse_panel(raw, source), "%s (no repo match)" % source
+        else:
+            raise AdvisorError("%s must be an array of strings or comma-separated advisor specs." % source)
+
+    env_model = (os.environ.get("PING_EXPERT_MODEL") or "").strip()
+    env_effort = (os.environ.get("PING_EXPERT_EFFORT") or "").strip()
+    env_second = (os.environ.get("PING_EXPERT_SECOND") or "").strip()
+    file_model = None if env_model else _coerce_file_scalar(config.get("PING_EXPERT_MODEL"), "PING_EXPERT_MODEL", path)
+    file_effort = None if env_effort else _coerce_file_scalar(config.get("PING_EXPERT_EFFORT"), "PING_EXPERT_EFFORT", path)
+    file_second = None if env_second else _coerce_file_scalar(config.get("PING_EXPERT_SECOND"), "PING_EXPERT_SECOND", path)
+
+    if env_model or env_effort or env_second or file_model or file_effort or file_second:
+        from_file = bool(file_model or file_effort or file_second)
+        source = ("%s defaults (no repo match)" % path) if from_file else ("server defaults (no match in %s)" % path)
+        m = advisor_model(env_model or file_model) if (env_model or file_model) else DEFAULT_MODEL
+        e = advisor_effort(env_effort or file_effort) if (env_effort or file_effort) else DEFAULT_EFFORT
+        specs = [parse_advisor_spec("claude:%s:%s" % (m, e), allow_bare_agy=False, source=source)]
+        sec = env_second or file_second or ""
+        if sec and sec.lower() not in ("off", "0", "false", "no"):
+            sec_source = "PING_EXPERT_SECOND" if env_second else ("%s PING_EXPERT_SECOND" % path)
+            for tok in sec.split(","):
+                entry = parse_advisor_spec(tok, allow_bare_agy=True, source=sec_source)
+                if entry["backend"] == "claude":
+                    raise AdvisorError("Use PING_EXPERT_ADVISORS instead of PING_EXPERT_SECOND for Claude entries "
+                                       "(got %r)" % tok.strip())
+                specs.append(entry)
+        return validate_advisor_list(specs, source), source
+    return None, None
+
+
+def repo_path_keys(repos, checkout):
+    """Return every key in repos matching canonical path checkout (exact key first)."""
+    matches = []
+    if checkout in repos:
+        matches.append(checkout)
+    norm_checkout = os.path.normcase(checkout)
+    for key in repos:
+        if key == checkout:
+            continue
+        path = os.path.expanduser(key)
+        if os.path.isabs(path) and os.path.normcase(os.path.realpath(path)) == norm_checkout:
+            matches.append(key)
+    return matches
+
+
+def repo_path_key(repos, checkout):
+    """Match entire canonical paths, never basenames or prefixes."""
+    matches = repo_path_keys(repos, checkout)
+    return matches[0] if matches else None
+
+
+def _resolve_repo_context(checkout, scope, git_root=None):
+    """Resolve (panel, source, default_effort) from user config and environment."""
+    path = repo_config_path()
+    config = read_user_config(path)
+    repos = config.get("repos") or {}
+    key = repo_path_key(repos, checkout)
+    if key is None and git_root and git_root != checkout:
+        key = repo_path_key(repos, git_root)
+    if key is None and scope in repos:
+        key = scope
+    if key is not None and key in repos:
+        source = "%s repos[%r]" % (path, key)
+        return parse_panel(repos[key], source), source, config, path
+    merged, source = _merged_default_panel(config, path)
+    if merged is not None:
+        return merged, source, config, path
+    return configured_advisors(), "server defaults (no match in %s)" % path, config, path
+
+
+def repo_advisors(checkout, scope, git_root=None):
+    """Resolve on every call. A server can serve different repos concurrently."""
+    panel, source, _, _ = _resolve_repo_context(checkout, scope, git_root=git_root)
+    return panel, source
+
+
+def write_repo_config(path, config):
+    """Atomically publish the user file so other clients never read a partial update."""
+    temp = tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=os.path.dirname(path), delete=False)
+    try:
+        with temp:
+            json.dump(config, temp, indent=2, ensure_ascii=False)
+            temp.write("\n")
+        os.replace(temp.name, path)
+    finally:
+        if os.path.exists(temp.name):
+            os.unlink(temp.name)
+
+
+def set_repo_advisors(checkout, advisors):
+    """Only change this repo's path entry, leaving any shared scope fallback intact."""
+    specs = parse_panel(advisors, "advisors") if advisors is not None else None
+    path = repo_config_path()
+    directory = os.path.dirname(path)
+    try:
+        os.makedirs(directory, mode=0o700, exist_ok=True)
+        with FileLock(path + ".lock"):
+            config = read_user_config(path, create=True)
+            repos = config["repos"]
+            matches = repo_path_keys(repos, checkout)
+            key = matches[0] if matches else checkout
+            if specs is None:
+                if not matches:
+                    print("No path setting for %s in %s." % (checkout, path))
+                    return
+                for dup in matches:
+                    del repos[dup]
+            else:
+                for dup in matches[1:]:
+                    del repos[dup]
+                repos[key] = [entry["spec"] for entry in specs]
+            write_repo_config(path, config)
+    except OSError as e:
+        raise AdvisorError("Cannot update %s: %s" % (path, e))
+    print("%s repos[%r] %s" % (path, key, ", ".join(repos[key]) if specs else "cleared"))
 
 
 def run_git_bytes(args, cwd, timeout=20, max_bytes=None, stdin_bytes=None):
@@ -1598,13 +2120,18 @@ def write_spill_file(directory, ping_id, text, sweep=True):
     return os.path.realpath(path)
 
 
-def state_dir(scope):
+def state_dir_path(scope):
+    """Compute the repository state directory path without creating or modifying it."""
     base = os.path.abspath(os.path.expanduser(
         os.environ.get("PING_EXPERT_HOME") or os.path.join(
             os.environ.get("XDG_STATE_HOME") or "~/.local/state", "ping-expert"
         )
     ))
-    path = os.path.join(base, scope)
+    return os.path.join(base, scope)
+
+
+def state_dir(scope):
+    path = state_dir_path(scope)
     # The advisor always runs from this neutral directory and reaches the worker's
     # checkout through --add-dir, so one session can serve every worktree.
     try:
@@ -1706,21 +2233,60 @@ def lock_key(name):
     return re.sub(r"[^A-Za-z0-9._-]+", "-", str(name)).strip("-.")[:60] or "model"
 
 
+def claude_family_lock_key(model):
+    """Sanitize a Claude model's family key so unrelated models (e.g. opus vs fable) initialize in parallel."""
+    _, _, specific = model_family(model)
+    if specific:
+        return lock_key("-".join(specific))
+    return lock_key(str(model or "").split("[", 1)[0])
+
+
+def _normalize_reset_model(raw):
+    """Normalize a reset --model value (stripping optional claude: prefix and :effort suffix)."""
+    text = str(raw or "").strip()
+    if text.lower().startswith("claude:"):
+        text = text.split(":", 1)[1]
+    if ":" in text:
+        head, tail = text.rsplit(":", 1)
+        if tail.lower() in EFFORTS:
+            text = head
+    return text.strip()
+
+
 def resolve_known_claude_key(sessions, model):
     """Return the canonical Claude session key if model is already known in sessions.json, else None."""
     entry = sessions.get(model)
     if entry:
         return entry.get("alias_of") or model
+    base_model = str(model or "").split("[", 1)[0]
+    if base_model and base_model != model:
+        entry = sessions.get(base_model)
+        if entry:
+            return entry.get("alias_of") or base_model
     for item in sessions.values():
-        if item.get("model") == model or item.get("alias_of") == model:
-            return model
+        if item.get("model") in (model, base_model):
+            return item["model"]
+        if item.get("alias_of") in (model, base_model):
+            return item["alias_of"]
+    # For an unversioned alias (e.g. "fable", "opus"), reuse a unique stored canonical key of the same family
+    # so switching from full name to alias preserves session continuity from the very first ping.
+    _, req_versions, req_specific = model_family(model)
+    if not req_versions and req_specific:
+        canonical_keys = {
+            k for k, v in sessions.items()
+            if v.get("session_id") and not v.get("thread") and not v.get("alias_of")
+        }
+        canonical_keys.update(v["model"] for v in sessions.values() if v.get("model"))
+        matches = [k for k in canonical_keys if same_model_family(model, k)]
+        if len(matches) == 1:
+            return matches[0]
     return None
 
 
 def other_branches(home, thread, since, new, model_key):
     """Lines for a ping about what this Claude session has not seen: the pings of other
     threads on their own branches of this model since the shared session was last asked."""
-    since, asked, seen_pings = max(since, time.time() - RECENT), {}, set()
+    since, reset_ts, asked, seen_pings = max(since, time.time() - RECENT), 0, {}, set()
     try:
         with open(os.path.join(home, "log.jsonl"), encoding="utf-8", errors="replace") as f:
             for line in f:
@@ -1728,14 +2294,26 @@ def other_branches(home, thread, since, new, model_key):
                     ping = json.loads(line)
                 except ValueError:
                     continue
-                if isinstance(ping, dict) and ping.get("branch") and "answer" in ping \
+                if not isinstance(ping, dict):
+                    continue
+                if ping.get("event") == "reset" and isinstance(ping.get("ts"), (int, float)):
+                    rm = ping.get("model")
+                    if rm is None or rm == model_key or same_model_family(rm, model_key):
+                        asked.clear()
+                        seen_pings.clear()
+                        reset_ts = max(reset_ts, ping["ts"])
+                        since = max(since, ping["ts"])
+                    continue
+                if ping.get("branch") and "answer" in ping \
                         and ping.get("thread") != thread and isinstance(ping.get("ts"), (int, float)):
-                    if (ping.get("answered_by") or ping.get("model")) != model_key:
+                    if (ping.get("session_key") or ping.get("answered_by") or ping.get("model")) != model_key:
                         continue
                     finished = ping["ended"] if isinstance(ping.get("ended"), (int, float)) else (
                         ping["ts"] + (ping.get("seconds") or 0))
-                    if finished > since:  # answered after that
+                    if finished > since and ping["ts"] >= reset_ts:  # answered after that
                         name = str(ping.get("thread"))
+                        if not os.path.isfile(branch_file(home, name, model_key)):
+                            continue
                         pid = ping.get("ping_id")
                         if pid:
                             if (name, pid) in seen_pings:
@@ -1893,8 +2471,8 @@ def run_cli(cmd, prompt, cwd, name, env=None, on_line=None, on_start=None, timeo
 
 
 def advisor_child_env(extra=None):
-    """Environment for read-only advisor subprocesses: blocks recursive pings and subagents."""
-    merged = dict(os.environ, PING_EXPERT_IN_ADVISOR="1", PING_EXPERT_SUBAGENTS="off")
+    """Environment for read-only advisor subprocesses: blocks recursive pings, subagents, and leaked GIT_*."""
+    merged = clean_git_env(extra={"PING_EXPERT_IN_ADVISOR": "1", "PING_EXPERT_SUBAGENTS": "off"})
     if extra:
         merged.update(extra)
     return merged
@@ -2172,9 +2750,9 @@ def consult_claude(spec, parts, diff_info, question, context, workdir, home, thr
 
     shared_root = os.path.join(home, "lock")
 
-    def execute():
+    def execute(locked_key=None):
         sessions = read_sessions(home)
-        key = resolve_known_claude_key(sessions, model) or model
+        key = locked_key if locked_key is not None else (resolve_known_claude_key(sessions, model) or model)
         main = sessions.get(key) or {}
         base = (main.get("session_id"), main.get("pings", 0))
         slot = "%s/%s" % (key, thread) if branch else key
@@ -2232,20 +2810,30 @@ def consult_claude(spec, parts, diff_info, question, context, workdir, home, thr
                     pass
         with FileLock(os.path.join(home, "sessions.lock"), cancel=cancel):
             sessions = read_sessions(home)
+            write_slot = True
             if key == model and reply["model"] != model:
-                key = reply["model"]
+                target = reply["model"]
+                sessions[model] = {"alias_of": target}
+                target_slot = "%s/%s" % (target, thread) if branch else target
+                known_slot = sessions.get(target_slot) or {}
+                key = target
+                if known_slot.get("session_id") and known_slot["session_id"] != session_id:
+                    # Another session already exists for this canonical slot; keep it intact without
+                    # bumping pings (which would invalidate branch bases) or asked (hiding branch notes).
+                    write_slot = False
+                else:
+                    slot = target_slot
+            elif key != model:
+                # Keep alias pointing at the slot key holding this resumed session so future turns
+                # continue it seamlessly even if Claude answered with a newer version string.
                 sessions[model] = {"alias_of": key}
-                slot = "%s/%s" % (key, thread) if branch else key
-                known_slot = sessions.get(slot) or {}
-                if known_slot.get("session_id"):
-                    session, session_id = known_slot, known_slot["session_id"]
-                    base = (known_slot.get("base"), known_slot.get("base_pings"))
-            sessions[slot] = {"session_id": session_id, "pings": session.get("pings", 0) + 1,
-                              "updated": time.time(), "asked": started}
-            if branch:
-                sessions[slot].update(model=key, thread=thread, base=base[0], base_pings=base[1])
+            if write_slot:
+                sessions[slot] = {"session_id": session_id, "pings": session.get("pings", 0) + 1,
+                                  "updated": time.time(), "asked": started}
+                if branch:
+                    sessions[slot].update(model=key, thread=thread, base=base[0], base_pings=base[1])
             write_sessions(home, sessions)
-        record["answer"], record["answered_by"] = reply["answer"], reply["model"]
+        record["answer"], record["answered_by"], record["session_key"] = reply["answer"], reply["model"], key
         if branch:
             bf = branch_file(home, thread, key)
             os.makedirs(os.path.dirname(bf), exist_ok=True)
@@ -2255,19 +2843,47 @@ def consult_claude(spec, parts, diff_info, question, context, workdir, home, thr
                 reply["model"], reply["answer"].strip()))
         return reply
 
+    logged = False
+
+    def write_log():
+        nonlocal logged
+        if logged:
+            return
+        logged = True
+        ended = time.time()
+        record["ended"] = ended
+        record["seconds"] = round(ended - started, 1)
+        append(os.path.join(home, "log.jsonl"), json.dumps(record) + "\n")
+
+    def run_and_log(locked_key=None):
+        try:
+            return execute(locked_key=locked_key)
+        except AdvisorError as e:
+            record["error"] = "interrupted" if (STOPPING.is_set() or (cancel and cancel.is_set())) else str(e)
+            raise
+        except BaseException:
+            record["error"] = "interrupted"
+            raise
+        finally:
+            write_log()
+
+    fam_lock = os.path.join(home, "family.%s.lock" % claude_family_lock_key(model))
+    # Hold the repo root lock shared for the full turn (including log.jsonl append) so reset's
+    # exclusive lock waits cleanly and cannot race log timestamps. Serialize unknown aliases only
+    # within their own model family so unrelated Claude models (e.g. opus + fable) run in parallel
+    # from the very first ping. Outer try/finally ensures lock-wait cancellations still log.
     try:
-        # Check sessions.json under shared root lock first so reset cannot race key lookup.
         with FileLock(shared_root, shared=True, cancel=cancel):
             known_key = resolve_known_claude_key(read_sessions(home), model)
             if known_key is not None:
-                model_lock = os.path.join(home, "model.%s.lock" % lock_key(known_key))
-                turn_lock = (os.path.join(home, "thread.%s.%s.lock" % (lock_key(known_key), thread))
-                             if branch else model_lock)
-                with FileLock(turn_lock, shared=False, cancel=cancel):
-                    return execute()
-        # First ping under an unknown name/alias: hold root lock exclusively so alias adoption cannot race.
-        with FileLock(shared_root, shared=False, cancel=cancel):
-            return execute()
+                with FileLock(fam_lock, shared=True, cancel=cancel):
+                    model_lock = os.path.join(home, "model.%s.lock" % lock_key(known_key))
+                    turn_lock = (os.path.join(home, "thread.%s.%s.lock" % (lock_key(known_key), thread))
+                                 if branch else model_lock)
+                    with FileLock(turn_lock, shared=False, cancel=cancel):
+                        return run_and_log(locked_key=known_key)
+            with FileLock(fam_lock, shared=False, cancel=cancel):
+                return run_and_log(locked_key=None)
     except AdvisorError as e:
         record["error"] = "interrupted" if (STOPPING.is_set() or (cancel and cancel.is_set())) else str(e)
         raise
@@ -2275,20 +2891,27 @@ def consult_claude(spec, parts, diff_info, question, context, workdir, home, thr
         record["error"] = "interrupted"
         raise
     finally:
-        ended = time.time()
-        record["ended"] = ended
-        record["seconds"] = round(ended - started, 1)
-        append(os.path.join(home, "log.jsonl"), json.dumps(record) + "\n")
+        write_log()
 
 
-def ask(question, workdir, thread, context="", paths=(), advisors=None, branch=False,
+def ask(question, workdir, thread, context="", paths=(), advisors=None, exclude=None, branch=False,
         caller_model=None, model=None, effort=None, skip_second=False):
     """Send one ping to all active peer advisors in parallel and return their opinions."""
     if os.environ.get("PING_EXPERT_IN_ADVISOR") == "1":
         raise AdvisorError("An advisor cannot ping another advisor.")
-    configured = configured_advisors()
-    specs, explicit = resolve_ping_advisors(configured, advisors=advisors, model=model,
-                                            effort=effort, skip_second=skip_second)
+    workdir = normalize_workdir(workdir)
+    checkout, scope, git_root = _repo_identity_parts(workdir)
+    # Always resolve the repository panel first: corrupt user config stays fail-closed even with
+    # explicit advisors, and shorthand selectors inherit the repository's version and effort.
+    configured, _, user_config, config_path = _resolve_repo_context(checkout, scope, git_root=git_root)
+    fallback_effort = _merged_default_effort(user_config, config_path)
+    specs, explicit = resolve_ping_advisors(configured, advisors=advisors, exclude=exclude, model=model,
+                                            effort=effort, skip_second=skip_second,
+                                            default_effort=fallback_effort)
+    excluded = []
+    if not _is_empty_selector_arg(exclude):
+        kept = {s["spec"] for s in specs}
+        excluded = [s for s in configured if s["spec"] not in kept]
     caller = " ".join(caller_model.split())[:120] if isinstance(caller_model, str) else ""
     active, skipped = [], []
     for spec in specs:
@@ -2307,23 +2930,30 @@ def ask(question, workdir, thread, context="", paths=(), advisors=None, branch=F
         )
 
     thread_label = thread_name(thread) if branch else thread
-    workdir = os.path.realpath(workdir)
-    if not os.path.isdir(workdir):
-        raise AdvisorError("workdir is not a directory: %s" % workdir)
-    home = state_dir(repo_scope(workdir))
+    home = state_dir(scope)
 
-    # Reject panels where an alias and canonical Claude model resolve to the same persistent session.
+    # Reject panels where an alias and canonical Claude model resolve to the same persistent session,
+    # including before an alias has been learned in sessions.json (while allowing a known alias
+    # paired with a distinct pinned version, e.g. opus->5-5 alongside claude-opus-4-6).
     known_sessions = read_sessions(home)
-    resolved_claude = set()
+    seen_claude = []
     for spec in active:
         if spec["backend"] == "claude":
-            canon = resolve_known_claude_key(known_sessions, spec["model"]) or spec["model"]
-            if canon in resolved_claude:
-                raise AdvisorError(
-                    "Panel contains duplicate Claude advisor resolving to %r (Claude sessions are keyed by model)."
-                    % canon
-                )
-            resolved_claude.add(canon)
+            orig = spec["model"]
+            canon = resolve_known_claude_key(known_sessions, orig) or orig.split("[", 1)[0]
+            canon_unversioned = not model_family(canon)[1]
+            for prev_canon in seen_claude:
+                prev_unversioned = not model_family(prev_canon)[1]
+                if canon == prev_canon or (
+                    (canon_unversioned or prev_unversioned)
+                    and same_model_family(canon, prev_canon)
+                ):
+                    label = prev_canon if not prev_unversioned else canon
+                    raise AdvisorError(
+                        "Panel contains duplicate Claude advisor resolving to %r (Claude sessions are keyed by model)."
+                        % label
+                    )
+            seen_claude.append(canon)
 
     if isinstance(paths, str):
         paths = [paths] if paths.strip() else []
@@ -2352,6 +2982,8 @@ def ask(question, workdir, thread, context="", paths=(), advisors=None, branch=F
         log_extra["caller_model"] = caller
     if skipped:
         log_extra["skipped_advisors"] = [{"advisor": s["spec"], "reason": s["reason"]} for s in skipped]
+    if excluded:
+        log_extra["excluded_advisors"] = [{"advisor": s["spec"], "reason": "excluded"} for s in excluded]
 
     results = [
         {"backend": spec["backend"], "model": spec["model"], "effort": spec["effort"],
@@ -2504,7 +3136,7 @@ def delegate(task, workdir, session=None, model=None, effort=None, watch=None):
     """Run one subagent turn with the Codex CLI and return its report, session, model and effort.
     watch(note, offline) is called while it runs: with its latest step, or when it loses the network."""
     model, effort, fast = subagent_settings(model, effort)
-    workdir = os.path.realpath(workdir)
+    workdir = normalize_workdir(workdir)
     if not os.path.isdir(workdir):
         raise AdvisorError("workdir is not a directory: %s" % workdir)
     session = str(session or "").strip()
@@ -2550,7 +3182,7 @@ def delegate(task, workdir, session=None, model=None, effort=None, watch=None):
                 watch(activity(kind, item), False)
 
     code, _, stderr = run_cli(cmd, prompt, workdir, "Codex",
-                              dict(os.environ, PING_EXPERT_SUBAGENTS="off"), seen)
+                              clean_git_env(extra={"PING_EXPERT_SUBAGENTS": "off"}), seen)
     session, report, error = got["session"], got["report"], got["error"] or got["offline"]
     # A subagent that stops half-way is not lost: its changes are on disk and its session can go on.
     resume = " To continue it, pass session %s." % session if session else ""
@@ -2648,6 +3280,60 @@ class Job:
                 self.who, state, self.ticket, now - self.started, detail, " Tell the user now." if news else "")
 
 
+def format_status(workdir, caller_model=None):
+    """Build the read-only status summary for workdir (never creates or modifies state_dir)."""
+    checkout, scope, git_root = _repo_identity_parts(workdir)
+    home = state_dir_path(scope)
+    panel, source = repo_advisors(checkout, scope, git_root=git_root)
+    sessions = read_sessions(home)
+    tools = advisor_tools()
+    max_diff = diff_limit()
+    subagents = subagent_settings() if subagents_enabled() else None
+    checkpoints = proactive()
+    codex_fast = switch("CODEX_FAST", "on")
+
+    lines = [
+        "scope:      %s" % scope,
+        "repository: %s" % checkout,
+        "state:      %s" % home,
+        "advisors:   %s" % ", ".join(entry["spec"] for entry in panel),
+        "source:     %s" % source,
+    ]
+    caller = " ".join(caller_model.split())[:120] if isinstance(caller_model, str) else ""
+    if caller:
+        active, skipped = [], []
+        for entry in panel:
+            if same_model_family(caller, entry["model"]):
+                skipped.append(entry["spec"])
+            else:
+                active.append(entry["spec"])
+        lines.append("caller:     %s" % caller)
+        lines.append("active:     %s" % (", ".join(active) if active else "(none — all match caller_model)"))
+        if skipped:
+            lines.append("skipped:    %s (same model family)" % ", ".join(skipped))
+    if any(entry["backend"] == "codex" for entry in panel):
+        lines.append("codex fast: %s" % ("on" if codex_fast else "off"))
+    if any(entry["backend"] == "claude" for entry in panel):
+        lines.append("tools:      %s" % tools)
+    lines.append("proactive:  %s" % ("on" if checkpoints else "off"))
+    lines.append("diff limit: %d chars" % max_diff)
+    lines.append("subagents:  %s" % ("%s, effort %s, fast %s" % (
+        subagents[0], subagents[1], "on" if subagents[2] else "off") if subagents else "off"))
+    for name in sorted(sessions):
+        if sessions[name].get("alias_of"):
+            lines.append("alias:      %s -> %s" % (name, sessions[name]["alias_of"]))
+        elif sessions[name].get("thread"):
+            lines.append("branch:     %s of %s  pings=%s  %s" % (
+                sessions[name]["thread"], sessions[name].get("model"),
+                sessions[name].get("pings", 0), sessions[name].get("session_id")))
+        else:
+            lines.append("session:    %s  pings=%s  %s" % (
+                name, sessions[name].get("pings", 0), sessions[name].get("session_id")))
+    if not sessions:
+        lines.append("session:    (none yet)")
+    return "\n".join(lines)
+
+
 class Server:
     """MCP over stdio: one JSON-RPC message per line."""
 
@@ -2709,6 +3395,13 @@ class Server:
         self.send({"jsonrpc": "2.0", "id": request_id, "result": result})
 
     def call_tool(self, name, args):
+        if name == "expert_status":
+            workdir = args.get("workdir") or os.getcwd()
+            try:
+                return format_status(workdir, caller_model=args.get("caller_model")), False
+            except Exception as e:
+                return str(e), True
+
         known = name in ("ask_expert", "expert_reply") or (
             self.subagents and name in ("run_subagent", "subagent_reply"))
         if known and name in STARTS:
@@ -2722,7 +3415,16 @@ class Server:
             # It must be said outright, because a thread inherits daemon from its parent.
             threading.Thread(target=self.run_job, args=(job, name, args), daemon=False).start()
         elif known:
-            job = self.jobs.get(args.get("ticket")) if args.get("ticket") else self.last.get(name)
+            ticket = args.get("ticket")
+            if ticket is not None and ticket != "":
+                if not isinstance(ticket, str):
+                    return "ticket must be a string.", True
+                job = self.jobs.get(ticket)
+                if job is not None and job.waiter != name:
+                    starter = "run_subagent" if job.waiter == "subagent_reply" else "ask_expert"
+                    return "Ticket %s belongs to %s; call %s instead." % (job.ticket, starter, job.waiter), True
+            else:
+                job = self.last.get(name)
             if job is None:
                 return "No %s is waiting for an answer in this thread." % (
                     "question" if name == "expert_reply" else "subagent"), True
@@ -2747,8 +3449,8 @@ class Server:
                 named = args.get("thread")  # a thread that names itself asks on its own branch
                 job.answer = wrap(ask(
                     args["question"], workdir, named or self.thread, args.get("context") or "",
-                    args.get("paths") or (), advisors=args.get("advisors"), branch=bool(named),
-                    caller_model=args.get("caller_model"), model=args.get("model"),
+                    args.get("paths") or (), advisors=args.get("advisors"), exclude=args.get("exclude"),
+                    branch=bool(named), caller_model=args.get("caller_model"), model=args.get("model"),
                     effort=args.get("effort"), skip_second=args.get("skip_second"),
                 ))
             else:
@@ -2777,8 +3479,10 @@ def main(argv=None):
                        help="file or directory the advisors should look at first (repeatable)")
     asker.add_argument("--thread", help="your own name, when you are one of several agents: persistent "
                                         "Claude advisors then give you a branch to yourself")
-    asker.add_argument("--advisors", help="comma-separated peer advisor specs for this ping "
-                                          "(default: PING_EXPERT_ADVISORS)")
+    asker.add_argument("--advisors", help="comma-separated advisor selectors or specs for this ping "
+                                          "(short names inherit the repository panel's version and effort)")
+    asker.add_argument("--exclude", help="comma-separated advisor names or backends to omit from this "
+                                         "repository's panel for this ping")
     asker.add_argument("--caller-model", help="your own model name if you know it (skips any configured "
                                               "advisor in the same model family)")
     # Hidden legacy flags kept for existing scripts / GEMINI.md snippets
@@ -2786,15 +3490,23 @@ def main(argv=None):
     asker.add_argument("--effort", choices=EFFORTS, help=argparse.SUPPRESS)
     asker.add_argument("--no-second", action="store_true", help=argparse.SUPPRESS)
     status = sub.add_parser("status", help="show the advisor panel, sessions and branches for this repository")
+    status.add_argument("--caller-model", help="preview which advisors would be skipped for this caller model")
+    setter = sub.add_parser("set-advisors", help="save this repository's default advisors in user settings")
+    choice = setter.add_mutually_exclusive_group(required=True)
+    choice.add_argument("advisors", nargs="?", help="comma-separated advisor specs for this repository")
+    choice.add_argument("--clear", action="store_true", help="remove this repository's path setting")
     reset = sub.add_parser("reset", help="forget persistent Claude advisor sessions and branches")
     reset.add_argument("--model", help="forget only this Claude model's session and its branches (default: all)")
-    for command in (asker, status, reset):
+    for command in (asker, status, reset, setter):
         command.add_argument("--workdir", default=os.getcwd(), help="checkout or worktree (default: here)")
     args = parser.parse_args(argv)
 
     try:
+        if args.command == "set-advisors":
+            checkout, _ = repo_identity(args.workdir)
+            set_repo_advisors(checkout, args.advisors)
+            return 0
         tools = advisor_tools()  # fail at startup, not on the first ping
-        panel = configured_advisors()
         seconds("WAIT", "50")
         seconds("TIMEOUT", "1800")
         seconds("ADVISOR_TIMEOUT", "0")
@@ -2812,51 +3524,49 @@ def main(argv=None):
         elif args.command == "ask":
             question = sys.stdin.read() if args.question == "-" else args.question
             print(wrap(ask(question, args.workdir, args.thread or env("THREAD", "cli"), args.context,
-                           paths=args.paths, advisors=args.advisors, branch=bool(args.thread),
-                           caller_model=args.caller_model, model=args.model,
+                           paths=args.paths, advisors=args.advisors, exclude=args.exclude,
+                           branch=bool(args.thread), caller_model=args.caller_model, model=args.model,
                            effort=args.effort, skip_second=args.no_second)))
+        elif args.command == "status":
+            print(format_status(args.workdir, caller_model=args.caller_model))
         else:
-            scope = repo_scope(os.path.realpath(args.workdir))
+            checkout, scope = repo_identity(args.workdir)
             home = state_dir(scope)
-            if args.command == "reset":
-                with FileLock(os.path.join(home, "lock")), FileLock(os.path.join(home, "sessions.lock")):
-                    sessions = read_sessions(home)
-                    if args.model:  # the model's session, its aliases and its branches
-                        gone = resolve_known_claude_key(sessions, args.model) or args.model
-                        shutil.rmtree(os.path.join(home, "cwd", "threads", lock_key(gone)), ignore_errors=True)
-                        sessions = {name: entry for name, entry in sessions.items()
-                                    if gone not in (name, entry.get("alias_of"), entry.get("model"))}
-                    else:
-                        sessions = {}
-                        shutil.rmtree(os.path.join(home, "cwd", "threads"), ignore_errors=True)
-                    write_sessions(home, sessions)
-                print("Advisor %s for %s forgotten." % (
-                    "session of %s" % args.model if args.model else "sessions", scope))
-            else:
+            with FileLock(os.path.join(home, "lock")), FileLock(os.path.join(home, "sessions.lock")):
                 sessions = read_sessions(home)
-                print("scope:      %s" % scope)
-                print("state:      %s" % home)
-                print("advisors:   %s" % ", ".join(entry["spec"] for entry in panel))
-                if any(entry["backend"] == "codex" for entry in panel):
-                    print("codex fast: %s" % ("on" if codex_fast else "off"))
-                if any(entry["backend"] == "claude" for entry in panel):
-                    print("tools:      %s" % tools)
-                print("proactive:  %s" % ("on" if checkpoints else "off"))
-                print("diff limit: %d chars" % max_diff)
-                print("subagents:  %s" % ("%s, effort %s, fast %s" % (
-                    subagents[0], subagents[1], "on" if subagents[2] else "off") if subagents else "off"))
-                for name in sorted(sessions):
-                    if sessions[name].get("alias_of"):
-                        print("alias:      %s -> %s" % (name, sessions[name]["alias_of"]))
-                    elif sessions[name].get("thread"):
-                        print("branch:     %s of %s  pings=%s  %s" % (
-                            sessions[name]["thread"], sessions[name].get("model"),
-                            sessions[name].get("pings", 0), sessions[name].get("session_id")))
-                    else:
-                        print("session:    %s  pings=%s  %s" % (
-                            name, sessions[name].get("pings", 0), sessions[name].get("session_id")))
-                if not sessions:
-                    print("session:    (none yet)")
+                if args.model:  # the model's session, its aliases and its branches
+                    target = _normalize_reset_model(args.model)
+                    if not target:
+                        raise AdvisorError("reset --model requires a non-empty model name (got %r)." % args.model)
+                    gone = resolve_known_claude_key(sessions, target)
+                    if gone is None:
+                        threads_dir = os.path.join(home, "cwd", "threads", lock_key(target))
+                        if os.path.exists(threads_dir):
+                            gone = target
+                        else:
+                            stored = sorted(
+                                {k for k, v in sessions.items() if not v.get("thread")}
+                                | {v["model"] for v in sessions.values() if v.get("model")}
+                            )
+                            if stored:
+                                raise AdvisorError("No Claude session matches %r (stored: %s)." % (
+                                    args.model, ", ".join(stored)))
+                            raise AdvisorError("No Claude session matches %r (no sessions stored for %s)." % (
+                                args.model, scope))
+                    shutil.rmtree(os.path.join(home, "cwd", "threads", lock_key(gone)), ignore_errors=True)
+                    sessions = {name: entry for name, entry in sessions.items()
+                                if gone not in (name, entry.get("alias_of"), entry.get("model"))}
+                    append(os.path.join(home, "log.jsonl"),
+                           json.dumps({"event": "reset", "ts": time.time(), "model": gone}) + "\n")
+                else:
+                    gone = None
+                    sessions = {}
+                    shutil.rmtree(os.path.join(home, "cwd", "threads"), ignore_errors=True)
+                    append(os.path.join(home, "log.jsonl"),
+                           json.dumps({"event": "reset", "ts": time.time(), "model": None}) + "\n")
+                write_sessions(home, sessions)
+            print("Advisor %s for %s forgotten." % (
+                "session of %s" % gone if gone else "sessions", scope))
     except AdvisorError as e:
         print("ping-expert: %s" % e, file=sys.stderr)
         return 1

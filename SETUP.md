@@ -64,7 +64,13 @@ overlaps a default above, use the carried-over value (except `PING_EXPERT_SUBAGE
 without `codex`). If subagents end up off — because `codex` is missing or because the
 carried-over setting turns them off — treat subagents as off in steps 4 and 5 as well.
 
-Only if the user asked for a multi-advisor panel (or carried `ADVISORS` / `SECOND` over
+For a panel requested for a specific repository, run
+`ping-expert set-advisors <specs> --workdir <checkout>` on the host running the server.
+Verify the selected panel and source with `ping-expert status --workdir <checkout>`.
+This [repository setting](README.md#choose-the-advisors) applies across clients. Keep
+the existing default for other repositories.
+
+Only if the user asked for a global multi-advisor panel (or carried `ADVISORS` / `SECOND` over
 from an existing registration), add `--env PING_EXPERT_ADVISORS=<specs>` with a
 comma-separated list of equal peer specs (`claude:<model>[:<effort>]`, `agy:<model>`,
 `codex:<model>[:<effort>]`, for example
@@ -85,8 +91,8 @@ agy mcp remove ping-claude
 
 ## 4. Allow the tools
 
-In `~/.gemini/antigravity-cli/settings.json`, add whichever of these five entries are
-missing from the list `permissions.allow`. With subagents off, add only the first three.
+In `~/.gemini/antigravity-cli/settings.json`, add whichever of these six entries are
+missing from the list `permissions.allow`. With subagents off, add only the first four.
 Create the file, the `permissions` object or the list if it is not there. If the list
 still has `"command(ping-claude)"` or any entry starting with `"mcp(ping-claude/"`,
 remove those entries. Keep every other key and every other entry that is already in the
@@ -95,12 +101,13 @@ file.
 ```json
 "mcp(ping-expert/ask_expert)",
 "mcp(ping-expert/expert_reply)",
+"mcp(ping-expert/expert_status)",
 "command(ping-expert)",
 "mcp(ping-expert/run_subagent)",
 "mcp(ping-expert/subagent_reply)"
 ```
 
-The third entry is for agents that have no MCP tools, such as the workers of a swarm:
+The fourth entry is for agents that have no MCP tools, such as the workers of a swarm:
 it lets them run `ping-expert ask` in a shell, outside the terminal sandbox, without
 asking the user.
 

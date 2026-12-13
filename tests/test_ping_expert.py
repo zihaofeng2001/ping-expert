@@ -71,6 +71,7 @@ class PingExpertTest(unittest.TestCase):
             if not key.startswith(("PING_EXPERT_", "PING_CLAUDE_"))
         }
         self.env.update(
+            PI_CODING_AGENT_DIR=os.path.join(self.tmp, "pi-agent"),
             PING_EXPERT_CLAUDE_BIN=fake_bin,
             PING_EXPERT_CODEX_BIN=fake_codex_bin,
             PING_EXPERT_AGY_BIN=fake_agy_bin,
@@ -114,7 +115,7 @@ class PingExpertTest(unittest.TestCase):
         newer = client.request("initialize", {"protocolVersion": "2099-01-01"})["result"]
         self.assertEqual(newer["protocolVersion"], "2025-11-25")
         tools = client.request("tools/list")["result"]["tools"]
-        self.assertEqual([tool["name"] for tool in tools], ["ask_expert", "expert_reply"])
+        self.assertEqual([tool["name"] for tool in tools], ["ask_expert", "expert_reply", "expert_status"])
         self.assertEqual(client.request("ping")["result"], {})
         self.assertEqual(client.request("resources/list")["error"]["code"], -32601)
 
@@ -172,7 +173,9 @@ class PingExpertTest(unittest.TestCase):
         client.tool("ask_expert", question="alias, not yet known", model="fable")
         client.tool("ask_expert", question="alias again", model="fable")
         client.tool("ask_expert", question="full name again")
-        first, _, alias, full = self.calls()
+        first, first_alias, alias, full = self.calls()
+        self.assertEqual(self.flag(first_alias, "--model"), "fable")
+        self.assertEqual(self.flag(first_alias, "--resume"), self.flag(first, "--session-id"))
         self.assertEqual(self.flag(alias, "--model"), "fable")
         self.assertEqual(self.flag(alias, "--resume"), self.flag(first, "--session-id"))
         self.assertEqual(self.flag(full, "--resume"), self.flag(first, "--session-id"))
@@ -921,7 +924,7 @@ class PingExpertTest(unittest.TestCase):
 
     def test_subagents_are_off_until_they_are_turned_on(self):
         client = self.client()
-        self.assertEqual(len(client.request("tools/list")["result"]["tools"]), 2)
+        self.assertEqual(len(client.request("tools/list")["result"]["tools"]), 3)
         self.assertNotIn("subagent", client.request("initialize")["result"]["instructions"])
         refused = client.request("tools/call", {"name": "run_subagent", "arguments": {"task": "t"}})
         self.assertIn("Unknown tool", refused["error"]["message"])
@@ -930,7 +933,7 @@ class PingExpertTest(unittest.TestCase):
 
         client = self.subagent_client()
         self.assertEqual([tool["name"] for tool in client.request("tools/list")["result"]["tools"]],
-                         ["ask_expert", "expert_reply", "run_subagent", "subagent_reply"])
+                         ["ask_expert", "expert_reply", "expert_status", "run_subagent", "subagent_reply"])
         self.assertIn("subagent", client.request("initialize")["result"]["instructions"])
         self.assertIn("subagents:  gpt-6.3-astra, effort medium, fast on",
                       self.cli("status", PING_EXPERT_SUBAGENTS="on").stdout)
@@ -1206,6 +1209,119 @@ class PingExpertTest(unittest.TestCase):
         self.assertEqual(scope(self.workdir), scope(self.workdir))
         self.assertNotEqual(scope(self.workdir), scope(plain))
 
+    def test_per_repo_panels_follow_each_mcp_workdir_and_reload(self):
+        self.env.pop("PING_EXPERT_SCOPE")
+        self.env["PING_EXPERT_ADVISORS"] = "claude:global:low"
+        # One long-lived MCP server, two different directories with the same basename.
+        other = os.path.join(self.tmp, "other", "work")
+        os.makedirs(other)
+        client = self.client()
+        self.assertIn("repository", client.request("tools/list")["result"]["tools"][0]["description"])
+        agent = self.env["PI_CODING_AGENT_DIR"]
+        os.mkdir(agent)
+        config = os.path.join(agent, "ping-expert.json")
+        other_status = self.cli("status", "--workdir", other).stdout
+        other_scope = re.search(r"scope:\s+(\S+)", other_status).group(1)
+        with open(config, "w") as f:
+            json.dump({"repos": {self.workdir: ["claude:opus:high", "agy:gemini-4-carbon-high"],
+                                 other_scope: "claude:sonnet:low"}}, f)
+
+        text, failed = client.tool("ask_expert", question="first", workdir=self.workdir,
+                                   caller_model="google/gemini-4-carbon")
+        self.assertFalse(failed, text)
+        self.assertIn("was skipped", text)
+        self.assertEqual(self.second_calls(), [])
+        text, failed = client.tool("ask_expert", question="second", workdir=other)
+        self.assertFalse(failed, text)
+        text, failed = client.tool("ask_expert", question="override", workdir=other,
+                                   caller_model="opus", advisors=["claude:opus:max"])
+        self.assertFalse(failed, text)
+        text, failed = client.tool("ask_expert", question="self", workdir=other, caller_model="sonnet")
+        self.assertTrue(failed, text)
+        self.assertIn("All configured advisors", text)
+        self.assertIn("repos[%r]" % other_scope, self.cli("status", "--workdir", other).stdout)
+        with open(config, "w") as f:
+            json.dump({"repos": {self.workdir: "claude:changed:medium"}}, f)
+        for directory in (self.workdir, other):
+            text, failed = client.tool("ask_expert", question="reload", workdir=directory)
+            self.assertFalse(failed, text)
+        self.assertEqual([(self.flag(c, "--model"), self.flag(c, "--effort")) for c in self.calls()],
+                         [("opus", "high"), ("sonnet", "low"), ("opus", "max"),
+                          ("changed", "medium"), ("global", "low")])
+
+    @unittest.skipUnless(shutil.which("git"), "git is not installed")
+    def test_set_advisors_applies_to_repo_including_subdirectories_and_worktrees(self):
+        self.env.pop("PING_EXPERT_SCOPE")
+        self.env["PING_EXPERT_CONFIG"] = os.path.join(self.tmp, "custom.json")
+
+        def git(*args):
+            subprocess.run(["git", "-C", self.workdir, "-c", "user.name=t", "-c",
+                            "user.email=t@example.com", *args], check=True, capture_output=True)
+
+        git("init", "-q")
+        git("commit", "-q", "--allow-empty", "-m", "init")
+        tree = os.path.join(self.tmp, "feature")
+        git("worktree", "add", "-q", tree)
+        subdir = os.path.join(tree, "sub")
+        os.mkdir(subdir)
+        scope = re.search(r"scope:\s+(\S+)", self.cli("status", PING_EXPERT_CONFIG="").stdout).group(1)
+        initial = {"PING_EXPERT_WAIT": 100, "repos": {scope: "claude:scope:low", "other": ["agy:keep"]}}
+        with open(self.env["PING_EXPERT_CONFIG"], "w") as f:
+            json.dump(initial, f)
+        run = self.cli("set-advisors", "claude:opus:max,agy:gemini-4-carbon-high", "--workdir", subdir)
+        self.assertEqual(run.returncode, 0, run.stderr)
+        for workdir in (subdir, self.workdir, tree):
+            status = self.cli("status", "--workdir", workdir, PING_EXPERT_ADVISORS="claude:global").stdout
+            self.assertIn("advisors:   claude:opus:max, agy:gemini-4-carbon-high", status)
+            self.assertIn(self.env["PING_EXPERT_CONFIG"], status)
+            self.assertIn(self.workdir, status)
+        run = self.cli("ask", "from shell", "--workdir", subdir, "--caller-model", "gemini-4-carbon")
+        self.assertEqual(run.returncode, 0, run.stderr)
+        self.assertEqual(self.flag(self.calls()[0], "--model"), "opus")
+        self.assertEqual(self.second_calls(), [])
+        self.assertEqual(self.cli("set-advisors", "--clear").returncode, 0)
+        with open(self.env["PING_EXPERT_CONFIG"]) as f:
+            self.assertEqual(json.load(f), initial)
+        self.assertIn("advisors:   claude:scope:low", self.cli("status", "--workdir", subdir).stdout)
+
+    def test_default_user_file_and_tilde_paths_with_a_shared_scope(self):
+        self.env.pop("PI_CODING_AGENT_DIR")
+        self.env["HOME"] = self.tmp
+        config = os.path.join(self.tmp, ".pi", "agent", "ping-expert.json")
+        run = self.cli("set-advisors", "claude:opus")
+        self.assertEqual(run.returncode, 0, run.stderr)
+        with open(config) as f:
+            self.assertEqual(json.load(f)["repos"], {self.workdir: ["claude:opus:xhigh"]})
+        with open(config, "w") as f:
+            json.dump({"repos": {"~/work": "claude:opus", "test": "claude:shared"}}, f)
+        self.assertIn("advisors:   claude:opus:xhigh", self.cli("status").stdout)
+        self.assertIn("advisors:   claude:shared:xhigh", self.cli("status", "--workdir", self.tmp).stdout)
+        self.assertEqual(self.cli("set-advisors", "claude:sonnet:high").returncode, 0)
+        with open(config) as f:
+            self.assertEqual(json.load(f)["repos"], {"~/work": ["claude:sonnet:high"], "test": "claude:shared"})
+
+    def test_repo_config_is_user_only_and_bad_mapping_never_sends_to_fallback(self):
+        with open(os.path.join(self.workdir, "ping-expert.json"), "w") as f:
+            json.dump({"repos": {"test": "claude:untrusted"}}, f)
+        self.assertIn("advisors:   claude:claude-fable-5-2:xhigh", self.cli("status").stdout)
+        config = os.path.join(self.tmp, "user.json")
+        self.env["PING_EXPERT_CONFIG"] = config
+        client = self.client()
+        bad_panels = [None, [], [1], ["unknown:bad"], ["claude:opus", "claude:opus:low"],
+                      {"PING_EXPERT_NOTIFY": "bad"}]
+        invalid = [json.dumps({"repos": {"test": bad}}) for bad in bad_panels]
+        for raw in invalid + ["[]", '{"repos":[]}', "{"]:
+            with open(config, "w") as f:
+                f.write(raw)
+            text, failed = client.tool("ask_expert", question="bad config")
+            self.assertTrue(failed, text)
+            self.assertIn(config, text)
+        self.assertEqual(self.calls(), [])
+        self.assertNotEqual(self.cli("set-advisors", "bad").returncode, 0)
+        self.assertNotEqual(self.cli("set-advisors", "claude:opus").returncode, 0)
+        with open(config) as f:
+            self.assertEqual(f.read(), "{")
+
     def test_peer_panel_spec_validation_precedence_and_status(self):
         self.assertEqual(ping_expert.parse_advisor_spec("claude:claude-fable-5-2"),
                          {"backend": "claude", "model": "claude-fable-5-2", "effort": "xhigh",
@@ -1453,6 +1569,7 @@ class PingExpertTest(unittest.TestCase):
             "ask_expert", question="fresh opus?", thread="alpha")
         fresh_opus = [c for c in self.calls() if "fresh opus?" in c["prompt"]][0]
         self.assertNotIn("earlier branch", fresh_opus["prompt"])
+        self.assertNotIn("Other threads asked you", fresh_opus["prompt"])
 
     def test_peer_panel_partial_failures_recursion_guard_allowlist_timeout_and_sigterm(self):
         panel = "claude:claude-fable-5-2:xhigh,agy:gemini-4-carbon-high,codex:gpt-6.3-astra:max"
@@ -2072,6 +2189,433 @@ class PingExpertTest(unittest.TestCase):
                 os.environ.update(saved_env)
         finally:
             ping_expert.write_spill_file = orig_write_spill
+
+    def test_advisor_shorthand_inheritance_override_adhoc_and_exclude(self):
+        config = os.path.join(self.tmp, "user.json")
+        self.env["PING_EXPERT_CONFIG"] = config
+        panel = [
+            "claude:claude-opus-5-5:high",
+            "claude:claude-fable-5-2:max",
+            "codex:gpt-6.3-astra:max",
+            "agy:gemini-4-carbon-high",
+        ]
+        with open(config, "w") as f:
+            json.dump({"repos": {self.workdir: panel}}, f)
+
+        client = self.client()
+        # Short name and prefixed alias inherit repo's pinned version and effort
+        for sel in (["opus"], ["claude:opus"]):
+            text, failed = client.tool("ask_expert", question="q-" + sel[0], workdir=self.workdir, advisors=sel)
+            self.assertFalse(failed, text)
+            self.assertEqual(text.count("<expert_opinion"), 1)
+        # One-off effort override keeps repo's pinned version
+        text, failed = client.tool("ask_expert", question="q-opus-max", workdir=self.workdir, advisors=["opus:max"])
+        self.assertFalse(failed, text)
+        # Multiple short names pick only those repo advisors with their own configured efforts
+        text, failed = client.tool("ask_expert", question="q-two", workdir=self.workdir, advisors=["opus", "fable"])
+        self.assertFalse(failed, text)
+        self.assertEqual(text.count("<expert_opinion"), 2)
+        # Codex short name preserves repo effort (max, not DEFAULT_EFFORT xhigh)
+        text, failed = client.tool("ask_expert", question="q-astra", workdir=self.workdir, advisors=["astra"])
+        self.assertFalse(failed, text)
+        # Bare backend group selects all configured Claude advisors
+        text, failed = client.tool("ask_expert", question="q-claude-all", workdir=self.workdir, advisors=["claude"])
+        self.assertFalse(failed, text)
+        self.assertEqual(text.count("<expert_opinion"), 2)
+        # Ad-hoc non-repo model with explicit backend runs without modifying repo config
+        text, failed = client.tool("ask_expert", question="q-sonnet", workdir=self.workdir,
+                                   advisors=["claude:sonnet:low"])
+        self.assertFalse(failed, text)
+        # Explicit different pinned version runs ad-hoc rather than being hijacked to repo's 5-5
+        text, failed = client.tool("ask_expert", question="q-opus46", workdir=self.workdir,
+                                   advisors=["claude:claude-opus-4-6:low"])
+        self.assertFalse(failed, text)
+
+        claude_calls = [(self.flag(c, "--model"), self.flag(c, "--effort")) for c in self.calls()]
+        self.assertEqual(claude_calls[:3], [
+            ("claude-opus-5-5", "high"),
+            ("claude-opus-5-5", "high"),
+            ("claude-opus-5-5", "max"),
+        ])
+        self.assertEqual(sorted(claude_calls[3:5]), [
+            ("claude-fable-5-2", "max"),
+            ("claude-opus-5-5", "high"),
+        ])
+        self.assertEqual(sorted(claude_calls[5:7]), [
+            ("claude-fable-5-2", "max"),
+            ("claude-opus-5-5", "high"),
+        ])
+        self.assertEqual(claude_calls[7:9], [
+            ("sonnet", "low"),
+            ("claude-opus-4-6", "low"),
+        ])
+        codex_calls = self.codex_advisor_calls()
+        self.assertEqual(len(codex_calls), 1)
+        self.assertEqual(self.flag(codex_calls[0], "--model"), "gpt-6.3-astra")
+        self.assertIn('model_reasoning_effort="max"', codex_calls[0]["args"])
+
+        # exclude omits named advisor(s) while preserving caller_model same-family skip on survivors
+        before_claude = len(self.calls())
+        before_codex = len(self.codex_advisor_calls())
+        before_agy = len(self.second_calls())
+        text, failed = client.tool("ask_expert", question="q-no-astra", workdir=self.workdir,
+                                   exclude=["astra"], caller_model="google/gemini-4-carbon")
+        self.assertFalse(failed, text)
+        self.assertIn("was skipped", text)
+        self.assertEqual(len(self.codex_advisor_calls()), before_codex)
+        self.assertEqual(len(self.second_calls()), before_agy)
+        self.assertEqual(len(self.calls()), before_claude + 2)
+
+        # Empty exclude is treated as unset (including alongside advisors), and non-empty exclude is logged
+        text, failed = client.tool("ask_expert", question="q-empty-exclude", workdir=self.workdir,
+                                   advisors=["opus"], exclude=[])
+        self.assertFalse(failed, text)
+        with open(os.path.join(self.env["PING_EXPERT_HOME"], "test", "log.jsonl")) as f:
+            entries = [json.loads(line) for line in f if line.strip()]
+        no_astra_entries = [e for e in entries if e.get("question") == "q-no-astra"]
+        self.assertTrue(no_astra_entries)
+        self.assertEqual(no_astra_entries[0].get("excluded_advisors"),
+                         [{"advisor": "codex:gpt-6.3-astra:max", "reason": "excluded"}])
+
+        # Explicit versioned backend:model specs are NOT hijacked by subsequence matching
+        with open(config, "w") as f:
+            json.dump({"repos": {self.workdir: [
+                "claude:claude-opus-4-6[1m]:high",
+                "codex:gpt-6.3-astra:max",
+                "agy:gemini-4-carbon-high",
+            ]}}, f)
+        before_c, before_x, before_a = len(self.calls()), len(self.codex_advisor_calls()), len(self.second_calls())
+        text, failed = client.tool("ask_expert", question="exact-adhoc", workdir=self.workdir,
+                                   advisors=["claude:claude-opus-4-6:low", "codex:gpt-6.3:high", "agy:gemini-4-carbon"])
+        self.assertFalse(failed, text)
+        self.assertEqual(self.flag(self.calls()[before_c], "--model"), "claude-opus-4-6")
+        self.assertEqual(self.flag(self.calls()[before_c], "--effort"), "low")
+        self.assertEqual(self.flag(self.codex_advisor_calls()[before_x], "--model"), "gpt-6.3")
+        self.assertEqual(self.flag(self.second_calls()[before_a], "--model"), "gemini-4-carbon")
+        # Bare versioned name without sub-family word must not cross into gpt-6.3-astra
+        text, failed = client.tool("ask_expert", question="bare-63", workdir=self.workdir, advisors=["gpt-6.3"])
+        self.assertTrue(failed, text)
+        self.assertIn("did not match", text)
+
+        # CLI --advisors and --exclude mirror MCP behavior
+        with open(config, "w") as f:
+            json.dump({"repos": {self.workdir: panel}}, f)
+        before_codex = len(self.codex_advisor_calls())
+        run = self.cli("ask", "cli-exclude", "--workdir", self.workdir, "--exclude", "claude,agy")
+        self.assertEqual(run.returncode, 0, run.stderr)
+        self.assertEqual(len(self.codex_advisor_calls()), before_codex + 1)
+
+        # Error cases: bare non-repo word, agy effort, unknown exclude, exclude all, mix advisors+exclude, ambiguity
+        for bad_kwargs, needle in (
+            ({"advisors": ["sonnet"]}, "did not match"),
+            ({"advisors": ["carbon:max"]}, "does not accept an effort"),
+            ({"advisors": ["claude:max"]}, "not just an effort"),
+            ({"exclude": ["nonexistent"]}, "did not match"),
+            ({"exclude": ["claude", "codex", "agy"]}, "were excluded"),
+            ({"advisors": ["opus"], "exclude": ["astra"]}, "Do not mix advisors with exclude"),
+        ):
+            text, failed = client.tool("ask_expert", question="bad", workdir=self.workdir, **bad_kwargs)
+            self.assertTrue(failed, "%r should fail: %s" % (bad_kwargs, text))
+            self.assertIn(needle, text)
+
+        with open(config, "w") as f:
+            json.dump({"repos": {self.workdir: ["claude:claude-opus-4-6:low", "claude:claude-opus-5-5:high"]}}, f)
+        text, failed = client.tool("ask_expert", question="ambig", workdir=self.workdir, advisors=["opus"])
+        self.assertTrue(failed, text)
+        self.assertIn("ambiguous", text)
+        self.assertIn("claude-opus-4-6", text)
+        self.assertIn("claude-opus-5-5", text)
+
+    def test_expert_status_mcp_tool_is_read_only_and_previews_caller_skip(self):
+        config = os.path.join(self.tmp, "user.json")
+        with open(config, "w") as f:
+            json.dump({"repos": {self.workdir: ["claude:claude-opus-5-5:high", "agy:gemini-4-carbon-high"]}}, f)
+        blocker = os.path.join(self.tmp, "blocker")
+        open(blocker, "w").close()
+        unwritable_home = os.path.join(blocker, "state")
+
+        client = self.client(PING_EXPERT_CONFIG=config, PING_EXPERT_HOME=unwritable_home)
+        text, failed = client.tool("expert_status", workdir=self.workdir, caller_model="google/gemini-4-carbon")
+        self.assertFalse(failed, text)
+        self.assertIn("advisors:   claude:claude-opus-5-5:high, agy:gemini-4-carbon-high", text)
+        self.assertIn("active:     claude:claude-opus-5-5:high", text)
+        self.assertIn("skipped:    agy:gemini-4-carbon-high (same model family)", text)
+        self.assertIn("session:    (none yet)", text)
+
+        # CLI status is also read-only and never tries to create state_dir
+        run = self.cli("status", "--workdir", self.workdir, "--caller-model", "gemini-4-carbon",
+                       PING_EXPERT_CONFIG=config, PING_EXPERT_HOME=unwritable_home)
+        self.assertEqual(run.returncode, 0, run.stderr)
+        self.assertIn("active:     claude:claude-opus-5-5:high", run.stdout)
+
+    @unittest.skipUnless(shutil.which("git"), "git is not installed")
+    def test_git_local_env_vars_do_not_override_workdir(self):
+        self.env.pop("PING_EXPERT_SCOPE")
+        config = os.path.join(self.tmp, "user.json")
+        self.env["PING_EXPERT_CONFIG"] = config
+        repo_a = os.path.join(self.tmp, "repoA")
+        repo_b = os.path.join(self.tmp, "repoB")
+        for repo, fname, content in ((repo_a, "a.py", "a = 1\n"), (repo_b, "b.py", "b = 1\n")):
+            os.mkdir(repo)
+            subprocess.run(["git", "-C", repo, "init", "-q"], check=True)
+            with open(os.path.join(repo, fname), "w") as f:
+                f.write(content)
+            subprocess.run(["git", "-C", repo, "-c", "user.name=t", "-c", "user.email=t@t", "add", "."], check=True)
+            subprocess.run(["git", "-C", repo, "-c", "user.name=t", "-c", "user.email=t@t",
+                            "commit", "-q", "-m", "init"], check=True)
+        with open(os.path.join(repo_a, "a.py"), "w") as f:
+            f.write("a = 999\n")
+        with open(os.path.join(repo_b, "b.py"), "w") as f:
+            f.write("b = 777\n")
+        with open(config, "w") as f:
+            json.dump({"repos": {repo_a: ["claude:sonnet:low"], repo_b: ["claude:opus:high"]}}, f)
+
+        client = self.client(GIT_DIR=os.path.join(repo_a, ".git"), GIT_WORK_TREE=repo_a)
+        status_text, failed = client.tool("expert_status", workdir=repo_b)
+        self.assertFalse(failed, status_text)
+        self.assertIn("repository: %s" % os.path.realpath(repo_b), status_text)
+        self.assertIn("claude:opus:high", status_text)
+
+        text, failed = client.tool("ask_expert", question="check repoB", workdir=repo_b)
+        self.assertFalse(failed, text)
+        call = self.calls()[0]
+        self.assertEqual((self.flag(call, "--model"), self.flag(call, "--effort")), ("opus", "high"))
+        self.assertIn("+b = 777", call["prompt"])
+        self.assertNotIn("a = 999", call["prompt"])
+
+    def test_reset_watermark_blocks_old_branch_injection_and_validates_model(self):
+        panel = "claude:claude-fable-5-2:xhigh,claude:claude-opus-5-5:high"
+        client = self.client(PING_EXPERT_ADVISORS=panel)
+        text, failed = client.tool("ask_expert", question="old beta question", thread="beta")
+        self.assertFalse(failed, text)
+
+        # Unknown or empty model reset fails instead of printing a silent success
+        bad = self.cli("reset", "--model", "nonexistent")
+        self.assertEqual(bad.returncode, 1)
+        self.assertIn("No Claude session matches", bad.stderr)
+        self.assertIn("claude-opus-5-5", bad.stderr)
+        bad_empty = self.cli("reset", "--model", "claude:")
+        self.assertEqual(bad_empty.returncode, 1)
+
+        # Normalized spec (claude:opus:high) resets only opus and prints canonical session name; fable still sees beta
+        run = self.cli("reset", "--model", "claude:opus:high")
+        self.assertEqual(run.returncode, 0, run.stderr)
+        self.assertIn("claude-opus-5-5", run.stdout)
+        text, failed = client.tool("ask_expert", question="post-opus-reset")
+        self.assertFalse(failed, text)
+        post_calls = {self.flag(c, "--model"): c["prompt"] for c in self.calls() if "post-opus-reset" in c["prompt"]}
+        self.assertNotIn("old beta question", post_calls["claude-opus-5-5"])
+        self.assertNotIn("Other threads asked you", post_calls["claude-opus-5-5"])
+        self.assertIn("old beta question", post_calls["claude-fable-5-2"])
+
+        # Full reset clears remaining branch history for fable too
+        self.assertEqual(self.cli("reset").returncode, 0)
+        text, failed = client.tool("ask_expert", question="post-full-reset")
+        self.assertFalse(failed, text)
+        for call in [c for c in self.calls() if "post-full-reset" in c["prompt"]]:
+            self.assertNotIn("old beta question", call["prompt"])
+            self.assertNotIn("Other threads asked you", call["prompt"])
+
+    def test_shared_config_file_defaults_fail_closed_and_duplicate_clear(self):
+        config = os.path.join(self.tmp, "user.json")
+        self.env["PING_EXPERT_CONFIG"] = config
+        self.env["HOME"] = self.tmp
+
+        # Top-level PING_EXPERT_ADVISORS in user config applies to CLI and MCP for unmapped repos
+        with open(config, "w") as f:
+            json.dump({
+                "PING_EXPERT_ADVISORS": ["claude:claude-fable-5-2:xhigh", "agy:gemini-4-carbon-high"],
+                "repos": None,
+            }, f)
+        status = self.cli("status").stdout
+        self.assertIn("advisors:   claude:claude-fable-5-2:xhigh, agy:gemini-4-carbon-high", status)
+        # Env PING_EXPERT_ADVISORS still beats file top-level default
+        env_status = self.cli("status", PING_EXPERT_ADVISORS="claude:sonnet:low").stdout
+        self.assertIn("advisors:   claude:sonnet:low", env_status)
+
+        # A legacy env key (PING_EXPERT_EFFORT) must NOT hide file-level PING_EXPERT_ADVISORS
+        with open(config, "w") as f:
+            json.dump({"PING_EXPERT_ADVISORS": ["codex:gpt-6.3-astra:max"], "PING_EXPERT_EFFORT": "low"}, f)
+        merged_status = self.cli("status", PING_EXPERT_EFFORT="high").stdout
+        self.assertIn("advisors:   codex:gpt-6.3-astra:max", merged_status)
+        # File-level PING_EXPERT_EFFORT applies to ad-hoc advisors lacking an explicit effort
+        client_eff = self.client()
+        text, failed = client_eff.tool("ask_expert", question="adhoc-file-effort",
+                                       workdir=self.workdir, advisors=["claude:sonnet"])
+        self.assertFalse(failed, text)
+        self.assertEqual(self.flag(self.calls()[-1], "--effort"), "low")
+        # set-advisors rejects [1m]-equivalent Claude duplicates immediately
+        self.assertNotEqual(self.cli("set-advisors", "claude:claude-opus-4-6:low,claude:claude-opus-4-6[1m]:high").returncode, 0)
+
+        # Bad top-level PING_EXPERT_ADVISORS does not crash serve or break a mapped repo, but fails unmapped repos
+        other = os.path.join(self.tmp, "other-repo")
+        os.mkdir(other)
+        with open(config, "w") as f:
+            json.dump({"PING_EXPERT_ADVISORS": ["bad-spec"], "repos": {self.workdir: ["claude:opus:high"]}}, f)
+        client = self.client()
+        text, failed = client.tool("ask_expert", question="mapped ok", workdir=self.workdir)
+        self.assertFalse(failed, text)
+        self.assertEqual((self.flag(self.calls()[-1], "--model"), self.flag(self.calls()[-1], "--effort")),
+                         ("opus", "high"))
+        text, failed = client.tool("ask_expert", question="unmapped fails", workdir=other)
+        self.assertTrue(failed, text)
+        self.assertIn(config, text)
+
+        # Corrupt JSON fails closed EVEN when caller passes explicit advisors
+        with open(config, "w") as f:
+            f.write("{broken")
+        text, failed = client.tool("ask_expert", question="bypass?", workdir=self.workdir,
+                                   advisors=["claude:opus:high"])
+        self.assertTrue(failed, text)
+        self.assertIn(config, text)
+
+        # set-advisors --clear deletes duplicate canonical and ~/ keys together
+        with open(config, "w") as f:
+            json.dump({"repos": {self.workdir: ["claude:opus:high"], "~/work": ["claude:sonnet:low"]}}, f)
+        self.assertEqual(self.cli("set-advisors", "--clear", "--workdir", self.workdir).returncode, 0)
+        with open(config) as f:
+            self.assertEqual(json.load(f)["repos"], {})
+
+    @unittest.skipUnless(shutil.which("git"), "git is not installed")
+    def test_git_failure_fails_closed_bare_and_separate_git_dir_share_config_and_tilde_workdir(self):
+        self.env.pop("PING_EXPERT_SCOPE")
+        config = os.path.join(self.tmp, "user.json")
+        self.env["PING_EXPERT_CONFIG"] = config
+        self.env["HOME"] = self.tmp
+        with open(config, "w") as f:
+            json.dump({"repos": {}}, f)
+
+        # Corrupt .git pointer fails closed instead of silently falling back to global defaults
+        corrupt = os.path.join(self.tmp, "corrupt-repo")
+        corrupt_sub = os.path.join(corrupt, "sub")
+        os.makedirs(corrupt_sub)
+        with open(os.path.join(corrupt, ".git"), "w") as f:
+            f.write("gitdir: /nonexistent/path\n")
+        run = self.cli("status", "--workdir", corrupt_sub)
+        self.assertEqual(run.returncode, 1)
+        self.assertIn("Could not identify git repository", run.stderr)
+
+        # Broken git binary outside any git repo still falls back cleanly (only fails when a git marker exists)
+        plain = os.path.join(self.tmp, "plain-outside-git")
+        os.mkdir(plain)
+        fake_bin_dir = os.path.join(self.tmp, "bad-git-bin")
+        os.mkdir(fake_bin_dir)
+        bad_git = os.path.join(fake_bin_dir, "git")
+        with open(bad_git, "w") as f:
+            f.write("#!/bin/sh\necho 'broken xcrun shim' >&2\nexit 69\n")
+        os.chmod(bad_git, 0o755)
+        bad_path = fake_bin_dir + os.pathsep + os.environ.get("PATH", "")
+        ok_plain = self.cli("status", "--workdir", plain, PATH=bad_path, GIT_CEILING_DIRECTORIES=self.tmp)
+        self.assertEqual(ok_plain.returncode, 0, ok_plain.stderr)
+        fail_repo = self.cli("status", "--workdir", corrupt_sub, PATH=bad_path, GIT_CEILING_DIRECTORIES=self.tmp)
+        self.assertEqual(fail_repo.returncode, 1)
+        self.assertIn("broken xcrun shim", fail_repo.stderr)
+
+        # Bare repo + linked worktrees share set-advisors config
+        bare = os.path.join(self.tmp, "bare.git")
+        bwt1 = os.path.join(self.tmp, "bwt1")
+        bwt2 = os.path.join(self.tmp, "bwt2")
+        subprocess.run(["git", "init", "-q", "--bare", bare], check=True)
+        subprocess.run(["git", "-C", bare, "worktree", "add", "-q", "--orphan", "-b", "main", bwt1], check=True)
+        subprocess.run(["git", "-C", bwt1, "-c", "user.name=t", "-c", "user.email=t@t",
+                        "commit", "-q", "--allow-empty", "-m", "init"], check=True)
+        subprocess.run(["git", "-C", bare, "worktree", "add", "-q", bwt2], check=True)
+        self.assertEqual(self.cli("set-advisors", "claude:opus:max", "--workdir", bwt1).returncode, 0)
+        for path in (bare, bwt1, bwt2):
+            st = self.cli("status", "--workdir", path).stdout
+            self.assertIn("advisors:   claude:opus:max", st)
+
+        # --separate-git-dir + linked worktree share set-advisors config
+        sep_git = os.path.join(self.tmp, "sep-meta")
+        sep_wt1 = os.path.join(self.tmp, "sep-wt1")
+        sep_wt2 = os.path.join(self.tmp, "sep-wt2")
+        subprocess.run(["git", "init", "-q", "--separate-git-dir", sep_git, sep_wt1], check=True)
+        subprocess.run(["git", "-C", sep_wt1, "-c", "user.name=t", "-c", "user.email=t@t",
+                        "commit", "-q", "--allow-empty", "-m", "init"], check=True)
+        subprocess.run(["git", "-C", sep_wt1, "worktree", "add", "-q", sep_wt2], check=True)
+        self.assertEqual(self.cli("set-advisors", "claude:sonnet:high", "--workdir", sep_wt1).returncode, 0)
+        for path in (sep_wt1, sep_wt2):
+            st = self.cli("status", "--workdir", path).stdout
+            self.assertIn("advisors:   claude:sonnet:high", st)
+
+        # Tilde workdir expands cleanly in ask_expert and expert_status outside Pi
+        client = self.client()
+        st_text, failed = client.tool("expert_status", workdir="~/work")
+        self.assertFalse(failed, st_text)
+        self.assertIn("repository: %s" % self.workdir, st_text)
+        ans, failed = client.tool("ask_expert", question="tilde workdir", workdir="~/work")
+        self.assertFalse(failed, ans)
+
+    def test_first_call_parallel_claudes_and_first_ping_alias_duplicate_rejection(self):
+        # First ping before any alias is learned still rejects alias + canonical Claude duplicate
+        text, failed = self.client(
+            PING_EXPERT_ADVISORS="claude:fable:xhigh,claude:claude-fable-5-2:high"
+        ).tool("ask_expert", question="dup on ping 1?")
+        self.assertTrue(failed, text)
+        self.assertIn("duplicate Claude advisor", text)
+        self.assertEqual(self.calls(), [])
+
+        # Distinct Claude families run in parallel on the VERY FIRST ping (empty sessions.json)
+        panel = "claude:claude-opus-5-5:high,claude:claude-fable-5-2:max"
+        text, failed = self.client(PING_EXPERT_ADVISORS=panel, FAKE_SLEEP="1").tool(
+            "ask_expert", question="first ping parallel?", wait_seconds=30)
+        self.assertFalse(failed, text)
+        self.assertEqual(text.count("<expert_opinion"), 2)
+        calls = self.calls()
+        self.assertEqual(len(calls), 2)
+        self.assertLess(calls[1]["start"], calls[0]["end"])
+
+        # Once opus -> claude-opus-5-5 is known, pairing opus with a different pinned version (4-6) succeeds
+        self.client().tool("ask_expert", question="learn opus", advisors=["claude:opus:high"])
+        text, failed = self.client().tool("ask_expert", question="opus + 4-6",
+                                          advisors=["claude:opus:high", "claude:claude-opus-4-6:low"])
+        self.assertFalse(failed, text)
+        self.assertEqual(text.count("<expert_opinion"), 2)
+
+        # Alias refresh / version shift keeps session continuity instead of splitting alias from session
+        self.assertEqual(self.cli("reset").returncode, 0)
+        c1 = self.client(FAKE_ALIAS_MAP=json.dumps({"opus": "claude-opus-4-6"}))
+        self.assertFalse(c1.tool("ask_expert", question="v46", advisors=["claude:opus:high"])[1])
+        # Now opus answers as claude-opus-5-5; both pings must keep resuming the stored session
+        c2 = self.client()
+        self.assertFalse(c2.tool("ask_expert", question="v55-a", advisors=["claude:opus:high"])[1])
+        self.assertFalse(c2.tool("ask_expert", question="v55-b", advisors=["claude:opus:high"])[1])
+        recent = [c for c in self.calls() if any(q in c["prompt"] for q in ("v46", "v55-a", "v55-b"))]
+        self.assertEqual(len(recent), 3)
+        sid = self.flag(recent[0], "--session-id")
+        self.assertEqual(self.flag(recent[1], "--resume"), sid)
+        self.assertEqual(self.flag(recent[2], "--resume"), sid)
+        stored = self.stored()
+        canonical_sids = [v["session_id"] for k, v in stored.items() if v.get("session_id") and not v.get("thread")]
+        self.assertEqual(canonical_sids, [sid])
+
+    def test_reply_tools_validate_ticket_type_and_kind(self):
+        client = self.subagent_client(FAKE_SLEEP="1.5", FAKE_CODEX_SLEEP="1.5")
+        exp_text, exp_failed = client.tool("ask_expert", question="slow q", wait_seconds=0)
+        sub_text, sub_failed = client.tool("run_subagent", task="slow task", workdir=self.workdir, wait_seconds=0)
+        self.assertFalse(exp_failed, exp_text)
+        self.assertFalse(sub_failed, sub_text)
+        exp_ticket = re.search(r"ticket (\w+)", exp_text).group(1)
+        sub_ticket = re.search(r"ticket (\w+)", sub_text).group(1)
+
+        # Wrong waiter tool rejects cross-kind ticket cleanly
+        wrong1, failed1 = client.tool("expert_reply", ticket=sub_ticket, wait_seconds=5)
+        self.assertTrue(failed1, wrong1)
+        self.assertIn("call subagent_reply instead", wrong1)
+        wrong2, failed2 = client.tool("subagent_reply", ticket=exp_ticket, wait_seconds=5)
+        self.assertTrue(failed2, wrong2)
+        self.assertIn("call expert_reply instead", wrong2)
+
+        # Unhashable non-string ticket returns a clean tool error instead of crashing JSON-RPC
+        bad_type, failed3 = client.tool("expert_reply", ticket=["not", "a", "string"])
+        self.assertTrue(failed3, bad_type)
+        self.assertIn("ticket must be a string", bad_type)
+
+        # Collect both jobs cleanly so background threads finish before tearDown
+        _, f_exp = client.tool("expert_reply", ticket=exp_ticket, wait_seconds=30)
+        _, f_sub = client.tool("subagent_reply", ticket=sub_ticket, wait_seconds=30)
+        self.assertFalse(f_exp)
+        self.assertFalse(f_sub)
 
     def test_pi_package_manifest_matches_version(self):
         root = os.path.dirname(SCRIPT)

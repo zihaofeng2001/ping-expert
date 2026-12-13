@@ -15,6 +15,8 @@ import sys
 import time
 
 ALIASES = {"fable": "claude-fable-5-2", "opus": "claude-opus-5-5"}
+if os.environ.get("FAKE_ALIAS_MAP"):
+    ALIASES.update(json.loads(os.environ["FAKE_ALIAS_MAP"]))
 
 args = sys.argv[1:]
 prompt = sys.stdin.read()

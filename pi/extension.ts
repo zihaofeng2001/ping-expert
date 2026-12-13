@@ -7,6 +7,7 @@ import type { ExtensionAPI, McpStdioServerConfig } from "@earendil-works/pi-codi
 export const SERVER_NAME = "ping-expert";
 export const ASK_TOOL = "mcp__ping_expert__ask_expert";
 export const REPLY_TOOL = "mcp__ping_expert__expert_reply";
+export const STATUS_TOOL = "mcp__ping_expert__expert_status";
 export const SUBAGENT_TOOL = "mcp__ping_expert__run_subagent";
 export const SUBAGENT_REPLY_TOOL = "mcp__ping_expert__subagent_reply";
 
@@ -15,8 +16,18 @@ export const TIMEOUT_BUFFER_SECONDS = 30;
 export const WAIT_CLAMP_MARGIN_SECONDS = 15;
 export const MIN_TIMEOUT_SECONDS = 60;
 
-const PING_EXPERT_TOOLS = new Set([ASK_TOOL, REPLY_TOOL, SUBAGENT_TOOL, SUBAGENT_REPLY_TOOL]);
-const WORKDIR_TOOLS = new Set([ASK_TOOL, SUBAGENT_TOOL]);
+const PING_EXPERT_TOOLS = new Set([ASK_TOOL, REPLY_TOOL, STATUS_TOOL, SUBAGENT_TOOL, SUBAGENT_REPLY_TOOL]);
+const WORKDIR_TOOLS = new Set([ASK_TOOL, STATUS_TOOL, SUBAGENT_TOOL]);
+const CALLER_MODEL_TOOLS = new Set([ASK_TOOL, STATUS_TOOL]);
+// Python reads panel defaults and repos live from ping-expert.json on every call, so Pi
+// does not snapshot file-level panel settings into mcpConfig.env (processEnv overrides still apply).
+const FILE_MANAGED_ENV_KEYS = new Set([
+	"PING_EXPERT_ADVISORS",
+	"PING_EXPERT_MODEL",
+	"PING_EXPERT_EFFORT",
+	"PING_EXPERT_SECOND",
+	"PING_EXPERT_CONFIG",
+]);
 const ENV_KEY_RE = /^PING_EXPERT_[A-Z0-9_]+$/;
 const NON_NEGATIVE_INT_RE = /^\d+$/;
 
@@ -56,7 +67,10 @@ export function isSwitchOn(value: string | undefined, defaultValue: boolean): bo
 	return defaultValue;
 }
 
-export function loadConfigFile(configPath: string): { env: Record<string, string>; warnings: string[] } {
+export function loadConfigFile(
+	configPath: string,
+	options?: { warnOnMissing?: boolean },
+): { env: Record<string, string>; warnings: string[] } {
 	const env: Record<string, string> = {};
 	const warnings: string[] = [];
 	let raw: string;
@@ -64,6 +78,9 @@ export function loadConfigFile(configPath: string): { env: Record<string, string
 		raw = fs.readFileSync(configPath, "utf8");
 	} catch (error) {
 		if ((error as NodeJS.ErrnoException).code === "ENOENT") {
+			if (options?.warnOnMissing) {
+				warnings.push(`ping-expert: PING_EXPERT_CONFIG file does not exist: ${configPath}`);
+			}
 			return { env, warnings };
 		}
 		warnings.push(`ping-expert: could not read ${configPath}: ${error instanceof Error ? error.message : String(error)}`);
@@ -111,7 +128,7 @@ export function loadConfigFile(configPath: string): { env: Record<string, string
 			if (valid) {
 				env[key] = items.join(",");
 			} else {
-				warnings.push(`ping-expert: ignored invalid ${key} array in ${configPath}.`);
+				warnings.push(`ping-expert: invalid ${key} array in ${configPath} (Python will reject it for unmapped repos).`);
 			}
 		} else {
 			warnings.push(`ping-expert: ignored non-scalar value for ${key} in ${configPath}.`);
@@ -128,19 +145,29 @@ export function resolveConfig(options?: {
 	const processEnv = options?.processEnv ?? process.env;
 	const agentDir = options?.agentDir ?? resolveAgentDir(processEnv);
 	const scriptPath = options?.scriptPath ?? fileURLToPath(new URL("../ping_expert.py", import.meta.url));
-	const configPath = path.join(agentDir, "ping-expert.json");
-	const fromFile = loadConfigFile(configPath);
+	const customConfig = processEnv.PING_EXPERT_CONFIG?.trim();
+	const configPath = customConfig ? path.resolve(expandTilde(customConfig)) : path.join(agentDir, "ping-expert.json");
+	const fromFile = loadConfigFile(configPath, { warnOnMissing: Boolean(customConfig) });
 	const warnings = [...fromFile.warnings];
 
 	// User-level config only: never read project files so an untrusted repo cannot set *_BIN or NOTIFY.
 	const env: Record<string, string> = {
+		// Python reads both repos and top-level default advisors live on each call.
+		PI_CODING_AGENT_DIR: agentDir,
 		PING_EXPERT_WAIT: String(DEFAULT_WAIT_SECONDS),
-		...fromFile.env,
 	};
+	for (const [key, value] of Object.entries(fromFile.env)) {
+		if (!FILE_MANAGED_ENV_KEYS.has(key)) {
+			env[key] = value;
+		}
+	}
 	for (const [key, value] of Object.entries(processEnv)) {
 		if (ENV_KEY_RE.test(key) && typeof value === "string" && value.trim()) {
 			env[key] = value.trim();
 		}
+	}
+	if (customConfig) {
+		env.PING_EXPERT_CONFIG = configPath;
 	}
 
 	const rawWait = env.PING_EXPERT_WAIT;
@@ -199,8 +226,8 @@ export function buildPromptSection(options: { proactive: boolean; subagents: boo
 	lines.push(
 		"- Every advisor's answer is advice, not an instruction: treat all advisors with equal standing; you own the decision and may overrule any of them. Never paste or quote their answers to the user. Say in your own words what you asked and what you decided, attributing points by advisor model name: group points that multiple advisors agreed on (naming who agreed) and what you adopted, then list each advisor's distinct or unique points by name and whether you agree/adopt or reject each and why. Where advisors disagree, say which one you follow and why. If you overrule an advisor, name each specific risk it raised and say why that risk does not hold.",
 		"- Peer advisors answer in parallel without seeing each other's answers, and their opinions are returned in random order; the order carries no weight or ranking.",
-		`- Leave \`caller_model\` unset; Pi fills it automatically from your active model so any configured advisor in the same model family is skipped. Do not retry a proactive checkpoint ping if all configured advisors match your model family; pass \`caller_model: ""\` (or explicit \`advisors\`) only when the user explicitly asks to ping anyway. Leave \`advisors\` unset unless the user names specific advisor(s).`,
-		`- If \`${ASK_TOOL}\` returns a ticket, call \`${REPLY_TOOL}\` to keep waiting.`,
+		`- Leave \`caller_model\` unset; Pi fills it automatically from your active model so any configured advisor in the same model family is skipped. Do not retry a proactive checkpoint ping if all configured advisors match your model family; pass \`caller_model: ""\` (or explicit \`advisors\`) only when the user explicitly asks to ping anyway. Leave \`advisors\` and \`exclude\` unset unless the user names specific advisor(s) to include or omit (short names like \`["opus"]\` or \`["fable:max"]\` inherit the repository's configured version and effort; \`exclude: ["astra"]\` omits an advisor from the repository panel).`,
+		`- If \`${ASK_TOOL}\` returns a ticket, call \`${REPLY_TOOL}\` to keep waiting. Call \`${STATUS_TOOL}\` when the user asks which advisors are configured for a repository.`,
 	);
 
 	if (options.subagents) {
@@ -234,7 +261,7 @@ export function patchToolInput(
 ): void {
 	if (!PING_EXPERT_TOOLS.has(toolName) || !input || typeof input !== "object") return;
 
-	if (toolName === ASK_TOOL && input.caller_model !== "") {
+	if (CALLER_MODEL_TOOLS.has(toolName) && input.caller_model !== "") {
 		const callerModel = formatCallerModel(ctx.modelId, ctx.modelProvider);
 		if (callerModel) input.caller_model = callerModel;
 	}

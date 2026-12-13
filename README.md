@@ -33,7 +33,8 @@ that the worker hands tasks to. That part is optional and off by default.
 | Rule | How it is enforced |
 |---|---|
 | Advisors cannot write code | Hard for what they can change. Claude advisors start with `--tools "Read,Grep,Glob" --restricted` (no edit/shell tool exists, no user settings/hooks/plugins/skills, and file reads stay inside `workdir` and Claude's own neutral `cwd`). Antigravity advisors run with `--settings` deny rules for writing files, running commands and calling MCP servers. Codex advisors run with `-s read-only`, `approval_policy="never"`, `web_search="disabled"`, `--ignore-user-config`, `--ignore-rules`, `--ephemeral`, `--disable apps/plugins/hooks`, `mcp_servers={}`, an isolated temp cwd outside the state dir, and event-stream abort on any non-allowlisted item or MCP call (only empty built-in `codex` resource-listing calls are permitted under `mcp_servers={}`; note: unlike Claude's `--restricted`, Codex read-only commands are not restricted to reads inside `workdir`). |
-| Parallel peer panel with no rank or ordering bias | Hard. Every advisor in `PING_EXPERT_ADVISORS` runs concurrently as an equal peer with a symmetric prompt — none is told it is primary/second/third and none sees another advisor's answer. Opinions are returned in random order per ping, and `caller_model` skips any peer in the same model family symmetrically across all backends. |
+| [Default advisors per repository](#choose-the-advisors) | Every client uses the repository of the requested `workdir`. Set a panel once with `ping-expert set-advisors` and all linked worktrees share it. |
+| Parallel peer panel with no rank or ordering bias | Every active advisor receives the same question in parallel. Each sees only its own answer. Opinions come back in random order, and `caller_model` skips peers in the same model family across all backends. |
 | Persistent Claude memory per repository and model | Hard. Each Claude model in the panel keeps one Claude Code session per repository (worktrees share it; per-model file locks let different Claude models answer in parallel). A worker that names its thread asks on a [branch](#branches) of that session instead. Antigravity and Codex advisors are stateless. |
 | The worker pings on its own at checkpoints | Soft. The checkpoints are in the server's MCP instructions, in the tool description, and in the rules file (or, in Pi, the extension's system prompt). The worker model decides when one applies; nothing forces it. |
 | You never read the advisors' raw output | By design. Advisors have no interface. Their answers go to the worker and to a local log file. |
@@ -262,7 +263,7 @@ shell `ping-expert ask` calls on the same repository.
 
 To configure `PING_EXPERT_*` settings persistently for Pi, create
 `~/.pi/agent/ping-expert.json` (or `$PI_CODING_AGENT_DIR/ping-expert.json` if set;
-user-level only — project files are never read, non-`PING_EXPERT_*` keys are ignored,
+user-level only — project files are never read, Python handles the [`repos` map](#choose-the-advisors) separately,
 strings/numbers/booleans are accepted with booleans mapped to `on`/`off`,
 `PING_EXPERT_ADVISORS` also accepts a JSON array of strings, and shell environment
 variables override it):
@@ -280,7 +281,7 @@ variables override it):
 ```
 
 If you override `ping-expert` in `~/.pi/agent/mcp.json` instead, Pi replaces the
-extension's registration (so settings in `ping-expert.json` no longer reach the server):
+extension's registration. Python still reads `repos` directly. For the other settings,
 include `command` and `args` (pointing to `ping_expert.py`), `"exposure": "direct"`, a
 `"timeout"` of at least `180` (and larger than `PING_EXPERT_WAIT`, since Pi defaults to
 `codemode` and 60 s), and any `env` entries directly in `mcp.json`. If you disable
@@ -290,8 +291,9 @@ prompt's pre-connect fallback, i.e., from the second prompt in a fresh session).
 
 For `status` or `reset` when `ping-expert` is only installed as a Pi package, run
 `python3 ~/.pi/agent/git/github.com/zihaofeng2001/ping-expert/ping_expert.py status`.
-Shell commands read `PING_EXPERT_*` from your shell environment rather than
-`ping-expert.json`, so export `PING_EXPERT_HOME` or `PING_EXPERT_SCOPE` if you customized
+Shell commands share both the `repos` map and the top-level default advisor panel from
+`ping-expert.json` (with shell `PING_EXPERT_*` environment variables taking precedence).
+Export `PING_EXPERT_HOME` or `PING_EXPERT_SCOPE` if you customized
 them there. To uninstall the Pi package later, run
 `pi remove git:github.com/zihaofeng2001/ping-expert` (then `/reload` or start a new Pi
 session; your advisor sessions and logs under `~/.local/state/ping-expert` are kept).
@@ -415,8 +417,9 @@ usage across your configured backends.
 
 | Tool | Purpose |
 |---|---|
-| `ask_expert(question, context?, paths?, workdir, thread?, advisors?, caller_model?, wait_seconds?)` | Ask all configured peer advisors in parallel. Blocks until they answer or the wait runs out; then returns a ticket. With `thread`, persistent Claude advisors give you a [branch](#branches). `advisors` overrides the panel for one ping when the user names specific advisor(s); `caller_model` skips any configured peer in the same model family. |
+| `ask_expert(question, context?, paths?, workdir, thread?, advisors?, exclude?, caller_model?, wait_seconds?)` | Ask the repository's configured peer advisors in parallel. Blocks until they answer or the wait runs out; then returns a ticket. With `thread`, persistent Claude advisors give you a [branch](#branches). `advisors` selects specific advisor(s) for one ping (short names like `["opus"]` or `["fable:max"]` inherit the repository's configured version and effort; explicit `backend:model` specs allow one-off advisors outside the panel). `exclude` omits named advisor(s) or backends (for example `["astra"]`) while keeping same-family skipping on the rest. `caller_model` skips any configured peer in the same model family. |
 | `expert_reply(ticket?, wait_seconds?)` | Keep waiting for an answer. Without a ticket it returns this thread's latest question. |
+| `expert_status(workdir, caller_model?)` | Read-only view of the active advisor panel, config source, repository scope, and stored Claude sessions for `workdir` (with optional `caller_model` skip preview). |
 
 A slow answer is never lost. If the wait runs out, or the client gives up on the call,
 the advisor keeps working and `expert_reply` collects the result. If the agent session
@@ -427,7 +430,7 @@ writing to the session.
 <a id="a-second-advisor"></a>
 ### Parallel peer advisor panel
 
-`ping-expert` queries all configured advisors in `PING_EXPERT_ADVISORS` **in parallel as
+`ping-expert` queries the [selected advisors](#choose-the-advisors) **in parallel as
 equal peers** — there is no primary/second/third hierarchy, none of the advisors is told
 any rank or sees another advisor's answer, and their opinions come back in **random
 order** on every ping:
@@ -474,11 +477,17 @@ Every ping, from `ask_expert` or from `ping-expert ask`, then does this:
   (passing `caller_model: ""` or explicit `advisors` opts out when the user explicitly
   asked to ping anyway). In Pi, `caller_model` is filled automatically from the active
   model.
-- To ask specific advisor(s) for a single ping (bypassing the configured panel and
-  same-family skip), pass `advisors` in `ask_expert` (for example
-  `advisors: ["claude:opus:high"]` or `advisors: ["codex:gpt-6.3-astra:max"]`) or
-  `--advisors` in `ping-expert ask`. (Legacy `--model`, `--effort`, `skip_second`, and
-  `--no-second` remain accepted as hidden compatibility shims.)
+- To ask specific advisor(s) for a single ping, pass `advisors` in `ask_expert` (or
+  `--advisors` in `ping-expert ask`). Short names such as `["opus"]`, `["fable:max"]`,
+  or `["claude:opus"]` match the repository's configured panel first and inherit its
+  pinned version and effort (unless effort is explicitly overridden); pass an explicit
+  `backend:model` spec (for example `["claude:sonnet:high"]` or
+  `["codex:gpt-6.3-astra:max"]`) for a one-off advisor outside the repository panel.
+  Explicitly selected `advisors` bypass same-family skipping. To omit specific advisor(s)
+  or backends from the repository's panel while keeping same-family skipping on the rest,
+  pass `exclude` (for example `exclude: ["astra"]`) or `--exclude astra`. (Legacy
+  `--model`, `--effort`, `skip_second`, and `--no-second` remain accepted as hidden
+  compatibility shims.)
 
 How the three backends compare:
 
@@ -582,15 +591,62 @@ they reach the same advisor. Two things about their diffs:
 
 ## Choose the advisors
 
-By default the panel has one advisor: `claude:claude-fable-5-2:xhigh`.
+Run `set-advisors` inside a repository to choose its default panel. Antigravity, Pi,
+Claude Code, Codex and the shell share this setting when they run ping-expert 0.9.0+
+under the same user on the same machine.
 
-- **For every ping**: set `PING_EXPERT_ADVISORS` where you register the server (or as a
-  JSON string array in `~/.pi/agent/ping-expert.json`), for example
-  `PING_EXPERT_ADVISORS=claude:claude-fable-5-2:xhigh,agy:gemini-4-carbon-high,codex:gpt-6.3-astra:max`.
-- **For one ping**: name specific advisor(s) in your request, such as "Ping opus at high
-  effort about the retry change" or "Ask only gpt-6.3-astra at max effort". The worker
-  passes `advisors` (e.g. `["claude:opus:high"]`) to `ask_expert`. From a shell:
-  `ping-expert ask "..." --advisors claude:opus:high`.
+```bash
+ping-expert set-advisors claude:opus:high,agy:gemini-4-carbon-high
+ping-expert status    # shows the repository, scope, selected panel and source
+ping-expert set-advisors claude:sonnet:medium --workdir ~/src/another-repo
+ping-expert set-advisors --clear   # remove the current repository's path entry
+```
+
+Each `ask_expert`, `ask`, or `expert_status` reads the user config again for its `workdir`,
+even in a running MCP server. Subdirectories and linked worktrees share the repository
+identity (main checkout path for normal repositories, or the shared git common directory
+for bare repositories and `--separate-git-dir` layouts). Outside Git, each directory has
+its own setting. Run `set-advisors` on the host that serves the ping when working remotely.
+
+The command updates only a path entry under `repos` in `~/.pi/agent/ping-expert.json`
+(or `$PI_CODING_AGENT_DIR/ping-expert.json`). You can also edit this user file by hand.
+Each key is a full checkout path (including `~/`) or a scope from `ping-expert status`.
+Each value is an array of advisor specs or a comma-separated string.
+
+```json
+{
+  "PING_EXPERT_ADVISORS": [
+    "claude:claude-fable-5-2:xhigh",
+    "agy:gemini-4-carbon-high",
+    "codex:gpt-6.3-astra:max"
+  ],
+  "repos": {
+    "~/src/app": ["claude:opus:high", "agy:gemini-4-carbon-high"],
+    "lib-a1b2c3d4": ["claude:sonnet:medium"]
+  }
+}
+```
+
+Precedence for each call: an exact path in `repos` wins over a scope; both replace the
+entire client default panel and keep automatic `caller_model` skipping. If neither
+matches, the server uses its process environment (`PING_EXPERT_ADVISORS` or legacy
+variables), then the shared user file's top-level `PING_EXPERT_ADVISORS` (or legacy
+keys), then `claude:claude-fable-5-2:xhigh`. An unreadable or malformed user file, a
+failed git repository check inside a repository, or an invalid matched panel fails closed
+and stops the ping (even when `advisors` is passed).
+
+For a one-off selection, pass `advisors` to `ask_expert` (or `--advisors` to
+`ping-expert ask`): short names like `opus`, `fable:max`, or `claude:opus` resolve against
+the repository's panel and inherit its version and effort (unless overridden), while an
+explicit `backend:model` spec not in the panel runs ad-hoc without changing the saved
+setting. To omit advisor(s) from the repository's panel for one ping, pass `exclude` (or
+`--exclude`), which keeps automatic same-family skipping on the remaining peers.
+
+To keep the user config elsewhere, set `PING_EXPERT_CONFIG` to the same absolute JSON file
+path in each client and the shell. Both `repos` and top-level `PING_EXPERT_ADVISORS`
+defaults are read live by Python across Antigravity, Pi, Claude Code, Codex, and shell
+commands (with per-client environment variables taking precedence for unmapped repos). The
+server never searches the checkout for a configuration file.
 
 A Claude model is any alias or full model name that your Claude Code account can use:
 `fable`, `opus`, `sonnet`, `haiku`, or a full name (including a Mythos model if your
@@ -706,12 +762,14 @@ connection to its model; commands such as `ssh` do not get out in the first plac
 
 ## Configuration
 
-All settings are environment variables of the `ping-expert` process. In Pi, set any of
-them in `~/.pi/agent/ping-expert.json` (shell environment variables take precedence).
+The [repository advisor map](#choose-the-advisors) is shared across clients. Configure
+server defaults with environment variables. Pi also accepts them in
+`~/.pi/agent/ping-expert.json` (shell environment variables take precedence).
 
 | Variable | Default | Meaning |
 |---|---|---|
-| `PING_EXPERT_ADVISORS` | `claude:claude-fable-5-2:xhigh` | Comma-separated (or JSON array in Pi's `ping-expert.json`) [peer advisor panel](#a-second-advisor): `claude:<model>[:<effort>]`, `agy:<model>`, and/or `codex:<model>[:<effort>]`. All active peers run in parallel and return opinions in random order. |
+| `PING_EXPERT_CONFIG` | `$PI_CODING_AGENT_DIR/ping-expert.json` or `~/.pi/agent/ping-expert.json` | Absolute user file path for the `repos` map. A leading `~/` expands to your home directory. |
+| `PING_EXPERT_ADVISORS` | `claude:claude-fable-5-2:xhigh` | Fallback [peer advisor panel](#parallel-peer-advisor-panel) for unmapped repositories. Accepts comma-separated specs or a JSON array in Pi's `ping-expert.json`. |
 | `PING_EXPERT_CODEX_FAST` | `on` | Codex's fast mode (`service_tier="fast"`) for read-only Codex advisors: faster answers, more Codex usage on every ping. `off` disables it. |
 | `PING_EXPERT_ADVISOR_TIMEOUT` | `0` (inherit `PING_EXPERT_TIMEOUT`) | Optional symmetric per-advisor deadline in seconds applied equally to every peer advisor (Claude, Antigravity, Codex), keeping `PING_EXPERT_TIMEOUT` long for subagents. `0` inherits `PING_EXPERT_TIMEOUT`. |
 | `PING_EXPERT_TOOLS` | `Read,Grep,Glob` | Claude advisor tools. Only `Read`, `Grep`, `Glob`, `WebSearch` and `WebFetch` are accepted. The two web tools cannot change files, but a prompt injection in your code could use them to send code out in a URL. |
@@ -721,7 +779,7 @@ them in `~/.pi/agent/ping-expert.json` (shell environment variables take precede
 | `PING_EXPERT_WAIT` | `50` (`150` in Pi) | Seconds a tool call blocks before it returns a ticket. Raise it if your client allows long tool calls, and keep it below the client's own limit. |
 | `PING_EXPERT_DIFF_LIMIT` | `80000` | Maximum characters of uncommitted `git status`, stat summary, and prioritized `git diff HEAD` attached inline to one ping (positive integer). When a diff exceeds this limit, a temporary full-diff spill file (whole chunks up to 2 MB; raw diffs over 10 MB fall back to `--stat` only) with line ranges is provided to each advisor for that turn. |
 | `PING_EXPERT_TIMEOUT` | `1800` | Seconds before one advisor call or one subagent run is abandoned. `0` means no limit. |
-| `PING_EXPERT_SCOPE` | per repository, or per directory outside git | Name of the advisor to use. Set one value everywhere to share a single advisor across repositories. |
+| `PING_EXPERT_SCOPE` | per repository, or per directory outside git | Override the session scope and scope lookup key. Path entries still take precedence. Sharing one scope also shares Claude memory for each model. |
 | `PING_EXPERT_THREAD` | random | Label for this worker thread in the advisor's view. A label alone starts no [branch](#branches). |
 | `PING_EXPERT_HOME` | `~/.local/state/ping-expert` | Where sessions and logs are kept. Set to `~/.local/state/ping-claude` to keep sessions from an older `ping-claude` install. |
 | `PING_EXPERT_CLAUDE_BIN` | `claude` | Path of the Claude Code CLI. |
@@ -755,11 +813,9 @@ where the advisors' raw output is kept. The directory is readable by your user o
 
 Each agent session starts its own `ping-expert` process. A ping does this:
 
-1. Resolve the configured peer panel (`PING_EXPERT_ADVISORS`, or legacy `MODEL`/`EFFORT`
-   + `SECOND`), skip any peer in the same model family as `caller_model` (unless explicit
-   `advisors` were passed), and compute the repository scope
-   (`git rev-parse --git-common-dir`, so all worktrees share it; outside git, the
-   directory itself is the key).
+1. Compute the checkout path and scope from `workdir` and `git rev-parse --git-common-dir`.
+   Resolve the [repository's panel](#choose-the-advisors) and skip peers in the same
+   model family as `caller_model` unless explicit `advisors` were passed.
 2. Run `git status --short` and a single prioritized `git diff HEAD` (capped at
    `PING_EXPERT_DIFF_LIMIT`, with a temporary per-invocation full-diff file when truncated)
    once for the checkout and launch every active peer advisor concurrently in parallel

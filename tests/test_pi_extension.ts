@@ -9,6 +9,7 @@ import pingExpertExtension, {
 	DEFAULT_WAIT_SECONDS,
 	REPLY_TOOL,
 	SERVER_NAME,
+	STATUS_TOOL,
 	SUBAGENT_REPLY_TOOL,
 	SUBAGENT_TOOL,
 	buildPromptSection,
@@ -45,6 +46,50 @@ describe("loadConfigFile & resolveConfig", () => {
 			assert.equal(resolved.mcpConfig.env?.PING_EXPERT_WAIT, "150");
 			assert.ok(resolved.mcpConfig.args?.[0].endsWith("ping_expert.py"));
 			assert.ok(fs.existsSync(resolved.mcpConfig.args![0]));
+		} finally {
+			fs.rmSync(dir, { recursive: true, force: true });
+		}
+	});
+
+	it("leaves repository and file-level advisor selection to Python and honors PING_EXPERT_CONFIG", () => {
+		const dir = makeTempDir();
+		try {
+			fs.writeFileSync(path.join(dir, "ping-expert.json"), JSON.stringify({
+				PING_EXPERT_ADVISORS: ["claude:global"],
+				PING_EXPERT_WAIT: 120,
+				repos: { "/repo": ["claude:local:high"] },
+			}));
+			const resolved = resolveConfig({ processEnv: { PI_CODING_AGENT_DIR: dir } });
+			assert.deepEqual(resolved.warnings, []);
+			assert.equal(resolved.mcpConfig.env?.PI_CODING_AGENT_DIR, dir);
+			// Panel settings from ping-expert.json stay out of env so Python reads edits live.
+			assert.equal(resolved.mcpConfig.env?.PING_EXPERT_ADVISORS, undefined);
+			assert.equal(resolved.mcpConfig.env?.repos, undefined);
+			assert.equal(resolved.waitSeconds, 120);
+
+			// Explicit processEnv PING_EXPERT_ADVISORS still forwards as an env override.
+			const withEnvPanel = resolveConfig({
+				processEnv: { PI_CODING_AGENT_DIR: dir, PING_EXPERT_ADVISORS: "claude:env:low" },
+			});
+			assert.equal(withEnvPanel.mcpConfig.env?.PING_EXPERT_ADVISORS, "claude:env:low");
+
+			// PING_EXPERT_CONFIG redirects both Pi's file load and Python's config path (resolving relative paths).
+			const custom = path.join(dir, "custom.json");
+			fs.writeFileSync(custom, JSON.stringify({ PING_EXPERT_WAIT: 75, PING_EXPERT_SUBAGENTS: true }));
+			const relCustom = path.relative(process.cwd(), custom);
+			const override = resolveConfig({ agentDir: dir, processEnv: { PING_EXPERT_CONFIG: relCustom } });
+			assert.equal(override.mcpConfig.env?.PING_EXPERT_CONFIG, custom);
+			assert.equal(override.waitSeconds, 75);
+			assert.equal(override.subagents, true);
+			assert.deepEqual(override.warnings, []);
+
+			// Missing explicit PING_EXPERT_CONFIG emits a startup warning matching Python's fail-closed check.
+			const missing = resolveConfig({
+				agentDir: dir,
+				processEnv: { PING_EXPERT_CONFIG: path.join(dir, "missing.json") },
+			});
+			assert.equal(missing.warnings.length, 1);
+			assert.match(missing.warnings[0], /does not exist/);
 		} finally {
 			fs.rmSync(dir, { recursive: true, force: true });
 		}
@@ -165,6 +210,16 @@ describe("patchToolInput & formatCallerModel", () => {
 		const inputGuessed: Record<string, unknown> = { question: "q", workdir: "/repo", caller_model: "stale-guess" };
 		patchToolInput(ASK_TOOL, inputGuessed, { cwd: "/repo", modelId: "gemini-4-carbon" }, 165);
 		assert.equal(inputGuessed.caller_model, "gemini-4-carbon");
+
+		const statusInput: Record<string, unknown> = { workdir: "~/repo" };
+		patchToolInput(STATUS_TOOL, statusInput, { cwd: "/workspace", modelId: "gemini-4-carbon", modelProvider: "antigravity-acp" }, 165);
+		assert.equal(statusInput.caller_model, "antigravity-acp/gemini-4-carbon");
+		assert.equal(statusInput.workdir, path.join(os.homedir(), "repo"));
+
+		const statusOptOut: Record<string, unknown> = { workdir: "", caller_model: "" };
+		patchToolInput(STATUS_TOOL, statusOptOut, { cwd: "/workspace", modelId: "gemini-4-carbon" }, 165);
+		assert.equal(statusOptOut.caller_model, "");
+		assert.equal(statusOptOut.workdir, "/workspace");
 	});
 
 	it("resolves missing/relative/tilde workdir and clamps wait_seconds across all four tools", () => {
@@ -199,6 +254,8 @@ describe("buildPromptSection & extension lifecycle", () => {
 	it("omits checkpoints and subagent done-checkpoint when proactive is false", () => {
 		const withBoth = buildPromptSection({ proactive: true, subagents: true });
 		assert.match(withBoth, /mcp__ping_expert__ask_expert/);
+		assert.match(withBoth, /mcp__ping_expert__expert_status/);
+		assert.match(withBoth, /exclude/);
 		assert.match(withBoth, /mcp__ping_expert__run_subagent/);
 		assert.match(withBoth, /at these checkpoints/);
 		assert.match(withBoth, /on the combined result/);
