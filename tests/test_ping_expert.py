@@ -2515,11 +2515,11 @@ class PingExpertTest(unittest.TestCase):
         bare = os.path.join(self.tmp, "bare.git")
         bwt1 = os.path.join(self.tmp, "bwt1")
         bwt2 = os.path.join(self.tmp, "bwt2")
-        subprocess.run(["git", "init", "-q", "--bare", bare], check=True)
+        subprocess.run(["git", "init", "-q", "--bare", "-b", "main", bare], check=True)
         subprocess.run(["git", "-C", bare, "worktree", "add", "-q", "--orphan", "-b", "main", bwt1], check=True)
         subprocess.run(["git", "-C", bwt1, "-c", "user.name=t", "-c", "user.email=t@t",
                         "commit", "-q", "--allow-empty", "-m", "init"], check=True)
-        subprocess.run(["git", "-C", bare, "worktree", "add", "-q", bwt2], check=True)
+        subprocess.run(["git", "-C", bare, "worktree", "add", "-q", "-b", "wt2", bwt2, "main"], check=True)
         self.assertEqual(self.cli("set-advisors", "claude:opus:max", "--workdir", bwt1).returncode, 0)
         for path in (bare, bwt1, bwt2):
             st = self.cli("status", "--workdir", path).stdout
