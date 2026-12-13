@@ -1,4 +1,5 @@
 """Offline tests: the real server process, driven over stdio, against a fake Claude CLI."""
+import errno
 import json
 import os
 import re
@@ -313,6 +314,97 @@ class PingExpertTest(unittest.TestCase):
                 return
             time.sleep(0.05)
         self.fail("process %d still runs" % pid)
+
+    def test_file_lock_opens_read_write_for_shared_and_exclusive(self):
+        real_fcntl = ping_expert.fcntl
+        if real_fcntl is None:
+            self.skipTest("fcntl unavailable")
+        path = os.path.join(self.tmp, "nfs.lock")
+        with open(path, "w") as f:
+            f.write("keep")
+        for shared in (True, False):
+            lock = ping_expert.FileLock(path, shared=shared)
+            with lock:
+                handle = lock.handle
+                self.assertTrue(handle.readable())
+                self.assertTrue(handle.writable())
+                flags = real_fcntl.fcntl(handle, real_fcntl.F_GETFL)
+                self.assertEqual(flags & os.O_ACCMODE, os.O_RDWR)
+                if shared:
+                    # Two shared locks coexist while an exclusive lock is blocked.
+                    with ping_expert.FileLock(path, shared=True) as second:
+                        self.assertEqual(
+                            real_fcntl.fcntl(second.handle, real_fcntl.F_GETFL) & os.O_ACCMODE,
+                            os.O_RDWR,
+                        )
+                        with open(path, "a+") as probe:
+                            with self.assertRaises(BlockingIOError):
+                                real_fcntl.flock(probe, real_fcntl.LOCK_EX | real_fcntl.LOCK_NB)
+            self.assertTrue(handle.closed)
+            self.assertIsNone(lock.handle)
+        with open(path) as f:
+            self.assertEqual(f.read(), "keep")
+
+    def test_file_lock_closes_handle_on_flock_error(self):
+        real_fcntl = ping_expert.fcntl
+        if real_fcntl is None:
+            self.skipTest("fcntl unavailable")
+        opened = []
+
+        class FailingFcntl:
+            LOCK_SH = real_fcntl.LOCK_SH
+            LOCK_EX = real_fcntl.LOCK_EX
+            LOCK_NB = real_fcntl.LOCK_NB
+            LOCK_UN = real_fcntl.LOCK_UN
+
+            @staticmethod
+            def flock(handle, op):
+                opened.append(handle)
+                raise OSError(errno.EBADF, "Bad file descriptor")
+
+        self.addCleanup(setattr, ping_expert, "fcntl", real_fcntl)
+        ping_expert.fcntl = FailingFcntl
+        path = os.path.join(self.tmp, "fail.lock")
+        lock = ping_expert.FileLock(path, shared=True)
+        with self.assertRaises(OSError) as ctx:
+            with lock:
+                pass
+        self.assertEqual(ctx.exception.errno, errno.EBADF)
+        self.assertEqual(len(opened), 1)
+        self.assertTrue(opened[0].closed)
+        self.assertIsNone(lock.handle)
+
+    def test_consult_claude_logs_oserror_instead_of_interrupted(self):
+        real_fcntl = ping_expert.fcntl
+        if real_fcntl is None:
+            self.skipTest("fcntl unavailable")
+
+        class FailingFcntl:
+            LOCK_SH = real_fcntl.LOCK_SH
+            LOCK_EX = real_fcntl.LOCK_EX
+            LOCK_NB = real_fcntl.LOCK_NB
+            LOCK_UN = real_fcntl.LOCK_UN
+
+            @staticmethod
+            def flock(handle, op):
+                raise OSError(errno.EBADF, "Bad file descriptor")
+
+        self.addCleanup(setattr, ping_expert, "fcntl", real_fcntl)
+        ping_expert.fcntl = FailingFcntl
+        home = os.path.join(self.tmp, "claude-err-home")
+        os.makedirs(os.path.join(home, "cwd"), exist_ok=True)
+        spec = {"backend": "claude", "model": "claude-fable-5-2", "effort": "xhigh",
+                "label": "claude-fable-5-2 (xhigh)", "spec": "claude:claude-fable-5-2:xhigh"}
+        diff_info = {"text": "", "header": "", "body": "", "manifest": "",
+                     "truncated": False, "spill_text": "", "limit": 0}
+        with self.assertRaises(OSError):
+            ping_expert.consult_claude(
+                spec, ["q"], diff_info, "q", "", self.workdir, home, "main", False,
+                lambda proc: None, "pid123", {},
+            )
+        with open(os.path.join(home, "log.jsonl")) as f:
+            entry = json.loads(f.readline())
+        self.assertIn("Bad file descriptor", entry["error"])
 
     def test_without_flock_threads_still_take_turns(self):
         self.addCleanup(setattr, ping_expert, "fcntl", ping_expert.fcntl)

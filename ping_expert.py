@@ -2164,28 +2164,38 @@ class FileLock:
     def __enter__(self):
         # Polls instead of blocking, so a ping that waits its turn can give up at shutdown/cancel.
         if fcntl:
-            self.handle = open(self.path, "a")
+            # Open read-write (O_RDWR | O_CREAT | O_APPEND) so both LOCK_SH and LOCK_EX succeed on
+            # NFSv4, which emulates flock() as byte-range locks and rejects LOCK_SH on O_WRONLY fds.
+            self.handle = open(self.path, "a+")
         else:
             local = THREAD_LOCKS.setdefault(self.path, threading.Lock())
-        while True:
-            if fcntl:
-                try:
-                    fcntl.flock(self.handle, (fcntl.LOCK_SH if self.shared else fcntl.LOCK_EX) | fcntl.LOCK_NB)
-                    return self
-                except BlockingIOError:
-                    time.sleep(0.1)
-            elif local.acquire(timeout=0.1):
-                return self
-            if STOPPING.is_set() or (self.cancel and self.cancel.is_set()):
+        try:
+            while True:
                 if fcntl:
-                    self.handle.close()
-                raise AdvisorError("interrupted" if (self.cancel and self.cancel.is_set()) else
-                                   "ping-expert is shutting down.")
+                    try:
+                        fcntl.flock(self.handle, (fcntl.LOCK_SH if self.shared else fcntl.LOCK_EX) | fcntl.LOCK_NB)
+                        return self
+                    except BlockingIOError:
+                        time.sleep(0.1)
+                elif local.acquire(timeout=0.1):
+                    return self
+                if STOPPING.is_set() or (self.cancel and self.cancel.is_set()):
+                    raise AdvisorError("interrupted" if (self.cancel and self.cancel.is_set()) else
+                                       "ping-expert is shutting down.")
+        except BaseException:
+            if self.handle is not None:
+                self.handle.close()
+                self.handle = None
+            raise
 
     def __exit__(self, *exc):
-        if fcntl:
-            fcntl.flock(self.handle, fcntl.LOCK_UN)
-            self.handle.close()
+        if self.handle is not None:
+            try:
+                if fcntl:
+                    fcntl.flock(self.handle, fcntl.LOCK_UN)
+            finally:
+                self.handle.close()
+                self.handle = None
         else:
             THREAD_LOCKS[self.path].release()
 
@@ -2858,7 +2868,7 @@ def consult_claude(spec, parts, diff_info, question, context, workdir, home, thr
     def run_and_log(locked_key=None):
         try:
             return execute(locked_key=locked_key)
-        except AdvisorError as e:
+        except Exception as e:
             record["error"] = "interrupted" if (STOPPING.is_set() or (cancel and cancel.is_set())) else str(e)
             raise
         except BaseException:
@@ -2884,7 +2894,7 @@ def consult_claude(spec, parts, diff_info, question, context, workdir, home, thr
                         return run_and_log(locked_key=known_key)
             with FileLock(fam_lock, shared=False, cancel=cancel):
                 return run_and_log(locked_key=None)
-    except AdvisorError as e:
+    except Exception as e:
         record["error"] = "interrupted" if (STOPPING.is_set() or (cancel and cancel.is_set())) else str(e)
         raise
     except BaseException:
