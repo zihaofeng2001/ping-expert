@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -13,11 +14,25 @@ import pingExpertExtension, {
 	SUBAGENT_REPLY_TOOL,
 	SUBAGENT_TOOL,
 	buildPromptSection,
+	checkStartupCompanionDrift,
 	formatCallerModel,
 	loadConfigFile,
 	patchToolInput,
 	resolveConfig,
 } from "../pi/extension.ts";
+import {
+	COMPANION_MANIFEST,
+	SETUP_STATE_FILENAME,
+	SUBAGENT_MARKER_FILENAME,
+	canonicalJsonStringify,
+	inspectCompanionDrift,
+	parseFrontmatterModel,
+	resolvePiPackageInfo,
+	sha256CanonicalJson,
+	sha256FileNormalized,
+	sha256Text,
+	splitModelSpec,
+} from "../pi/companion-drift.mjs";
 import {
 	isAnthropicModel,
 	isAstraModel,
@@ -25,6 +40,12 @@ import {
 	resolveChildExtensions,
 	resolvePackageExtensionEntries,
 } from "../docs/pi-setup/subagent-companion.ts";
+import { parseArgs as parseSyncArgs, runSync } from "../docs/pi-setup/sync-pi-setup.mjs";
+import {
+	evaluateCompanionDriftChecks,
+	parseArgs as parseVerifyArgs,
+	resolveModelInRuntime,
+} from "../docs/pi-setup/verify-pi-setup.mjs";
 
 function makeTempDir(): string {
 	return fs.mkdtempSync(path.join(os.tmpdir(), "ping-expert-pi-test-"));
@@ -476,5 +497,877 @@ describe("docs/pi-setup companion helpers & assets", () => {
 		}
 		const codexAgent = fs.readFileSync(path.join(root, "docs", "pi-setup", "agents", "codex.md"), "utf8");
 		assert.match(codexAgent, /model: openai-codex\/gpt-6\.3-astra:medium/);
+		const pkg = JSON.parse(fs.readFileSync(path.join(root, "package.json"), "utf8"));
+		assert.ok(pkg.files.includes("pi/"));
+		assert.ok(pkg.files.includes("docs/pi-setup/"));
+		assert.ok(pkg.files.includes("SETUP_PI.md"));
+	});
+
+	it("keeps COMPANION_MANIFEST current hashes synchronized with live docs/pi-setup assets", () => {
+		const root = fileURLToPath(new URL("..", import.meta.url));
+		const docsDir = path.join(root, "docs", "pi-setup");
+		assert.equal(
+			sha256FileNormalized(path.join(docsDir, COMPANION_MANIFEST.patchFile)),
+			COMPANION_MANIFEST.patchSha256,
+		);
+		assert.equal(
+			sha256FileNormalized(path.join(docsDir, COMPANION_MANIFEST.companionFile)),
+			COMPANION_MANIFEST.companionSha256,
+		);
+		for (const [file, info] of Object.entries(COMPANION_MANIFEST.agents)) {
+			assert.equal(
+				sha256FileNormalized(path.join(docsDir, "agents", file)),
+				info.currentSha256,
+				`Rotate previous hash into historySha256s and update currentSha256 for ${file}`,
+			);
+			assert.ok(!info.historySha256s.includes(info.currentSha256));
+		}
+		assert.deepEqual(
+			fs.readdirSync(path.join(docsDir, "agents")).filter((f) => f.endsWith(".md")).sort(),
+			Object.keys(COMPANION_MANIFEST.agents).sort(),
+		);
+		assert.ok(
+			COMPANION_MANIFEST.agents["codex.md"].historySha256s.includes(
+				"4e50886a15b329168c0462d7919f0a4ae50d895ac1cb40d342ac6ed01ca6f459",
+			),
+		);
+		assert.ok(COMPANION_MANIFEST.agents["codex.md"].historicalModels.includes("openai-codex/gpt-6.2-astra"));
+		for (const [key, info] of Object.entries(COMPANION_MANIFEST.models)) {
+			const obj = JSON.parse(fs.readFileSync(path.join(docsDir, info.file), "utf8"));
+			assert.equal(
+				sha256CanonicalJson(obj),
+				info.currentCanonicalSha256,
+				`Rotate previous canonical hash into historyCanonicalSha256s and update currentCanonicalSha256 for ${key}`,
+			);
+			assert.ok(!info.historyCanonicalSha256s.includes(info.currentCanonicalSha256));
+		}
+	});
+});
+
+const OLD_07X_CODEX_MD = `---
+name: codex
+description: Coding subagent powered by openai-codex (gpt-6.2-astra:medium) with full file and shell tools
+tools: read, bash, edit, write, grep, find, ls
+model: openai-codex/gpt-6.2-astra:medium
+---
+
+<!-- managed-by: ping-expert SETUP_PI.md -->
+
+You are an autonomous coding subagent working in an isolated context window for a parent orchestrator agent.
+
+Rules:
+- Complete the assigned task end-to-end using the available tools, and verify your changes (tests/checks) when applicable.
+- Stay strictly within your assigned files and scope: other subagents may be editing other files in the same repository concurrently.
+- Do not commit, push, or reset git state unless the task explicitly asks for it.
+- Keep your final report concise and factual: list files changed, key edits, verification commands run with results, and any remaining caveats.
+`;
+
+function makeFakePiPackage(root: string, version: string, files: Record<string, string>): string {
+	const pkgDir = path.join(root, `pi-${version}`);
+	const exDir = path.join(pkgDir, "examples", "extensions", "subagent");
+	fs.mkdirSync(exDir, { recursive: true });
+	fs.writeFileSync(
+		path.join(pkgDir, "package.json"),
+		JSON.stringify({ name: "@earendil-works/pi-coding-agent", version }),
+	);
+	for (const [name, content] of Object.entries(files)) {
+		fs.writeFileSync(path.join(exDir, name), content, "utf8");
+	}
+	return pkgDir;
+}
+
+describe("companion drift detection, verification, and sync", () => {
+	it("canonicalizes nested JSON, normalizes CRLF/BOM text, and parses frontmatter models", () => {
+		const a = { b: 1, nested: { z: [1, 2], a: -0, undef: undefined }, a: "x" };
+		const b = { a: "x", nested: { a: 0, z: [1, 2] }, b: 1 };
+		const diffArrayOrder = { a: "x", nested: { a: 0, z: [2, 1] }, b: 1 };
+		assert.equal(canonicalJsonStringify(a), canonicalJsonStringify(b));
+		assert.equal(sha256CanonicalJson(a), sha256CanonicalJson(b));
+		assert.notEqual(sha256CanonicalJson(a), sha256CanonicalJson(diffArrayOrder));
+
+		assert.equal(sha256Text("hello\nworld\n"), sha256Text("\uFEFFhello\r\nworld\r\n"));
+		assert.equal(
+			sha256Text(OLD_07X_CODEX_MD.replace(/\n/g, "\r\n")),
+			"4e50886a15b329168c0462d7919f0a4ae50d895ac1cb40d342ac6ed01ca6f459",
+		);
+
+		assert.deepEqual(parseFrontmatterModel("---\nmodel: openai-codex/gpt-6.3-astra:medium # comment\n---\n"), {
+			valid: true,
+			model: "openai-codex/gpt-6.3-astra:medium",
+			reason: null,
+		});
+		assert.deepEqual(parseFrontmatterModel('---\r\nmodel: "anthropic/claude-fable-5-2:xhigh"\r\n---\r\n'), {
+			valid: true,
+			model: "anthropic/claude-fable-5-2:xhigh",
+			reason: null,
+		});
+		assert.deepEqual(parseFrontmatterModel("---\nname: custom\n---\nbody\n"), {
+			valid: true,
+			model: null,
+			reason: null,
+		});
+		assert.deepEqual(parseFrontmatterModel("---\nmodel: # comment only\n---\n"), {
+			valid: true,
+			model: null,
+			reason: null,
+		});
+		assert.deepEqual(parseFrontmatterModel('---\n"model": openai-codex/gpt-6.3-astra:medium\n---\n'), {
+			valid: true,
+			model: "openai-codex/gpt-6.3-astra:medium",
+			reason: null,
+		});
+		assert.equal(parseFrontmatterModel("no frontmatter").valid, false);
+		assert.equal(parseFrontmatterModel('---\nmodel: "unclosed\n---\n').valid, false);
+		assert.equal(parseFrontmatterModel("---\nmodel: [unterminated\n---\n").valid, false);
+		assert.equal(parseFrontmatterModel("---\nmodel: a/b\nmodel: c/d\n---\n").valid, false);
+		assert.equal(parseFrontmatterModel("---\nmodel: foo bar\n---\n").valid, false);
+
+		const astraSpec = splitModelSpec("openai-codex/gpt-6.3-astra:medium");
+		assert.equal(astraSpec.valid, true);
+		assert.equal(astraSpec.provider, "openai-codex");
+		assert.equal(astraSpec.strippedId, "gpt-6.3-astra");
+		assert.equal(astraSpec.thinkingLevel, "medium");
+		assert.equal(astraSpec.canonicalBase, "openai-codex/gpt-6.3-astra");
+
+		const colonTagSpec = splitModelSpec("anthropic/custom:v2");
+		assert.equal(colonTagSpec.valid, true);
+		assert.equal(colonTagSpec.exactId, "custom:v2");
+		assert.equal(colonTagSpec.strippedId, "custom:v2");
+		assert.equal(colonTagSpec.thinkingLevel, null);
+
+		const noProvider = splitModelSpec("claude-fable-5-2:xhigh");
+		assert.equal(noProvider.valid, true);
+		assert.equal(noProvider.provider, null);
+		assert.equal(noProvider.strippedId, "claude-fable-5-2");
+
+		assert.equal(splitModelSpec("/missing-provider").valid, false);
+		assert.equal(splitModelSpec("provider/").valid, false);
+	});
+
+	it("stays silent for Part A-only users and harmless Pi version-only bumps, while flagging real drift", () => {
+		const tmp = makeTempDir();
+		const root = fileURLToPath(new URL("..", import.meta.url));
+		try {
+			// Part A-only user (even with an unrelated custom agent): silent
+			const partA = path.join(tmp, "part-a");
+			fs.mkdirSync(path.join(partA, "agents"), { recursive: true });
+			fs.writeFileSync(path.join(partA, "agents", "reviewer.md"), "---\nname: reviewer\n---\n");
+			const partAReport = inspectCompanionDrift({ agentDir: partA, repoDir: root, piPackageDir: "" });
+			assert.equal(partAReport.detected, false);
+			assert.deepEqual(partAReport.actionableIssues, []);
+			assert.equal(checkStartupCompanionDrift(partA, { repoDir: root, piPackageDir: "" }), null);
+
+			// Managed companion up to date even after Pi version bumps 1.9.0 -> 1.10.0 with identical upstream files
+			const upToDate = path.join(tmp, "up-to-date");
+			const indexBody = "export default function() {}\n";
+			const agentsBody = "export function discoverAgents() {}\n";
+			const pi110 = makeFakePiPackage(tmp, "1.10.0", { "index.ts": indexBody, "agents.ts": agentsBody });
+			const subDir = path.join(upToDate, "extensions", "subagent");
+			fs.mkdirSync(subDir, { recursive: true });
+			fs.mkdirSync(path.join(upToDate, "agents"), { recursive: true });
+			fs.writeFileSync(path.join(subDir, "index.ts"), "// patched\n");
+			fs.writeFileSync(path.join(subDir, "agents.ts"), agentsBody);
+			fs.copyFileSync(
+				path.join(root, "docs", "pi-setup", "subagent-companion.ts"),
+				path.join(subDir, "subagent-companion.ts"),
+			);
+			fs.writeFileSync(
+				path.join(subDir, SUBAGENT_MARKER_FILENAME),
+				JSON.stringify({
+					pi_version: "1.9.0",
+					upstream_index_sha256: sha256Text(indexBody),
+					upstream_agents_sha256: sha256Text(agentsBody),
+					patch_sha256: COMPANION_MANIFEST.patchSha256,
+					companion_sha256: COMPANION_MANIFEST.companionSha256,
+				}),
+			);
+			fs.copyFileSync(
+				path.join(root, "docs", "pi-setup", "agents", "codex.md"),
+				path.join(upToDate, "agents", "codex.md"),
+			);
+			// Customized fable.md (narrowed tools) must NOT spam startup warnings
+			const customFable = fs
+				.readFileSync(path.join(root, "docs", "pi-setup", "agents", "fable.md"), "utf8")
+				.replace("tools: read, bash, edit, write, grep, find, ls", "tools: read, grep, find, ls");
+			fs.writeFileSync(path.join(upToDate, "agents", "fable.md"), customFable);
+
+			const cleanReport = inspectCompanionDrift({ agentDir: upToDate, repoDir: root, piPackageDir: pi110 });
+			assert.equal(cleanReport.detected, true);
+			assert.equal(cleanReport.subagent.status, "up-to-date");
+			assert.equal(cleanReport.subagent.piVersionDiffers, true);
+			assert.equal(cleanReport.agents["fable.md"].status, "customized");
+			assert.deepEqual(cleanReport.actionableIssues, []);
+			assert.equal(checkStartupCompanionDrift(upToDate, { repoDir: root, piPackageDir: pi110 }), null);
+
+			// Now simulate upstream agents.ts changing + stale 0.7.x codex.md + stale models.json
+			fs.writeFileSync(path.join(pi110, "examples", "extensions", "subagent", "agents.ts"), "// changed\n");
+			fs.writeFileSync(path.join(upToDate, "agents", "codex.md"), OLD_07X_CODEX_MD);
+			const oldAstraModel = { id: "gpt-6.3-astra", api: "openai-codex-responses", contextWindow: 200000 };
+			fs.writeFileSync(
+				path.join(upToDate, "models.json"),
+				JSON.stringify({ providers: { "openai-codex": { models: [oldAstraModel] } } }),
+			);
+			fs.writeFileSync(
+				path.join(upToDate, SETUP_STATE_FILENAME),
+				JSON.stringify({
+					version: 1,
+					agent_templates: {},
+					model_entries: { "openai-codex/gpt-6.3-astra": sha256CanonicalJson(oldAstraModel) },
+				}),
+			);
+
+			// Update marker with modern installed_files so changing upstream agents.ts is detected as upstream drift
+			fs.writeFileSync(
+				path.join(subDir, SUBAGENT_MARKER_FILENAME),
+				JSON.stringify({
+					pi_version: "1.9.0",
+					upstream_index_sha256: sha256Text(indexBody),
+					upstream_agents_sha256: sha256Text(agentsBody),
+					upstream_files: { "index.ts": sha256Text(indexBody), "agents.ts": sha256Text(agentsBody) },
+					installed_files: {
+						"index.ts": sha256FileNormalized(path.join(subDir, "index.ts")),
+						"agents.ts": sha256FileNormalized(path.join(subDir, "agents.ts")),
+						"subagent-companion.ts": sha256FileNormalized(path.join(subDir, "subagent-companion.ts")),
+					},
+					patch_sha256: COMPANION_MANIFEST.patchSha256,
+					companion_sha256: COMPANION_MANIFEST.companionSha256,
+				}),
+			);
+
+			const drifted = inspectCompanionDrift({ agentDir: upToDate, repoDir: root, piPackageDir: pi110 });
+			assert.equal(drifted.subagent.status, "drifted");
+			assert.equal(drifted.subagent.upstreamAgentsDrifted, true);
+			assert.equal(drifted.agents["codex.md"].status, "stale-official");
+			assert.equal(drifted.models.entries["openai-codex/gpt-6.3-astra"].status, "stale-official");
+			assert.equal(drifted.hasAutoSyncableDrift, true);
+			const toast = checkStartupCompanionDrift(upToDate, { repoDir: root, piPackageDir: pi110 });
+			assert.ok(toast);
+			assert.match(toast, /extensions\/subagent/);
+			assert.match(toast, /agents\/codex\.md/);
+			assert.match(toast, /gpt-6\.2-astra:medium -> openai-codex\/gpt-6\.3-astra:medium/);
+			assert.match(toast, /models\.json/);
+			assert.match(toast, /sync-pi-setup\.mjs" --agent-dir .* --pi-package .* --upgrade-only --apply/);
+
+			// Customized/pre-marker codex.md still on deprecated gpt-6.2-astra warns without auto-sync claim
+			const customOldCodex = OLD_07X_CODEX_MD.replace("<!-- managed-by: ping-expert SETUP_PI.md -->\n\n", "");
+			fs.writeFileSync(path.join(upToDate, "agents", "codex.md"), customOldCodex);
+			fs.writeFileSync(path.join(pi110, "examples", "extensions", "subagent", "agents.ts"), agentsBody);
+			fs.unlinkSync(path.join(upToDate, "models.json"));
+			const deprecatedCustom = inspectCompanionDrift({ agentDir: upToDate, repoDir: root, piPackageDir: pi110 });
+			assert.equal(deprecatedCustom.agents["codex.md"].status, "customized");
+			assert.equal(deprecatedCustom.agents["codex.md"].deprecatedModel, "openai-codex/gpt-6.2-astra:medium");
+			assert.equal(deprecatedCustom.hasAutoSyncableDrift, false);
+			const customToast = checkStartupCompanionDrift(upToDate, { repoDir: root, piPackageDir: pi110 });
+			assert.ok(customToast);
+			assert.match(customToast, /deprecated openai-codex\/gpt-6\.2-astra:medium/);
+			assert.doesNotMatch(customToast, /--upgrade-only --apply/);
+		} finally {
+			fs.rmSync(tmp, { recursive: true, force: true });
+		}
+	});
+
+	it("notifies startup drift once in UI sessions and respects headless mode and PING_EXPERT_CHECK_DRIFT=off", () => {
+		const tmp = makeTempDir();
+		const origDir = process.env.PI_CODING_AGENT_DIR;
+		const savedPingEnv = Object.entries(process.env).filter(([key]) => key.startsWith("PING_EXPERT_"));
+		for (const [key] of savedPingEnv) delete process.env[key];
+		process.env.PI_CODING_AGENT_DIR = tmp;
+		try {
+			fs.mkdirSync(path.join(tmp, "agents"), { recursive: true });
+			fs.writeFileSync(path.join(tmp, "agents", "codex.md"), OLD_07X_CODEX_MD);
+
+			const handlers = new Map<string, (...args: any[]) => void>();
+			const fakePi = {
+				registerMcpServer: () => {},
+				on: (event: string, fn: (...args: any[]) => void) => handlers.set(event, fn),
+				getAllTools: () => [],
+				getCommands: () => [],
+			};
+			pingExpertExtension(fakePi as any);
+
+			const notifications: string[] = [];
+			// Headless session_start does not notify or consume the one-shot UI check
+			handlers.get("session_start")?.({}, { hasUI: false, ui: { notify: (m: string) => notifications.push(m) } });
+			assert.equal(notifications.length, 0);
+
+			// First UI session_start notifies once
+			handlers.get("session_start")?.({}, { hasUI: true, ui: { notify: (m: string) => notifications.push(m) } });
+			assert.equal(notifications.length, 1);
+			assert.match(notifications[0], /agents\/codex\.md/);
+
+			// Second UI session_start in same process does not re-notify
+			handlers.get("session_start")?.({}, { hasUI: true, ui: { notify: (m: string) => notifications.push(m) } });
+			assert.equal(notifications.length, 1);
+
+			// Opt-out via ping-expert.json silences startup drift notification
+			fs.writeFileSync(path.join(tmp, "ping-expert.json"), JSON.stringify({ PING_EXPERT_CHECK_DRIFT: "off" }));
+			const optOutHandlers = new Map<string, (...args: any[]) => void>();
+			pingExpertExtension({
+				registerMcpServer: () => {},
+				on: (event: string, fn: (...args: any[]) => void) => optOutHandlers.set(event, fn),
+				getAllTools: () => [],
+				getCommands: () => [],
+			} as any);
+			const optOutNotes: string[] = [];
+			optOutHandlers.get("session_start")?.({}, { hasUI: true, ui: { notify: (m: string) => optOutNotes.push(m) } });
+			assert.deepEqual(optOutNotes, []);
+		} finally {
+			if (origDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+			else process.env.PI_CODING_AGENT_DIR = origDir;
+			for (const [key, value] of savedPingEnv) {
+				if (value !== undefined) process.env[key] = value;
+			}
+			fs.rmSync(tmp, { recursive: true, force: true });
+		}
+	});
+
+	it("evaluates verify-pi-setup drift failures vs warnings and validates frontmatter models", () => {
+		const tmp = makeTempDir();
+		const root = fileURLToPath(new URL("..", import.meta.url));
+		try {
+			const catalog = [
+				{ provider: "openai-codex", id: "gpt-6.3-astra" },
+				{ provider: "openai-codex", id: "gpt-6.2-astra" },
+				{ provider: "anthropic", id: "claude-fable-5-2" },
+				{ provider: "anthropic", id: "claude-fable-5-2:custom-tag" },
+			];
+			const fakeRuntime = {
+				getModel: (p: string, id: string) => catalog.find((m) => m.provider === p && m.id === id),
+				getModels: (p?: string) => (p ? catalog.filter((m) => m.provider === p) : catalog),
+			};
+
+			assert.equal(
+				resolveModelInRuntime(fakeRuntime, splitModelSpec("anthropic/claude-fable-5-2:custom-tag")).resolved,
+				true,
+			);
+			assert.equal(
+				resolveModelInRuntime(fakeRuntime, splitModelSpec("openai-codex/gpt-6.3-astra:medium")).resolved,
+				true,
+			);
+			assert.equal(resolveModelInRuntime(fakeRuntime, splitModelSpec("claude-fable-5-2:xhigh")).resolved, true);
+
+			// Stale official codex.md fails under --expect-companion even when gpt-6.2-astra exists in runtime
+			fs.mkdirSync(path.join(tmp, "agents"), { recursive: true });
+			fs.writeFileSync(path.join(tmp, "agents", "codex.md"), OLD_07X_CODEX_MD);
+			fs.copyFileSync(path.join(root, "docs", "pi-setup", "agents", "fable.md"), path.join(tmp, "agents", "fable.md"));
+			const staleEval = evaluateCompanionDriftChecks({
+				companionDrift: inspectCompanionDrift({ agentDir: tmp, repoDir: root, piPackageDir: "" }),
+				modelRuntime: fakeRuntime,
+				expectCompanion: true,
+				expectMythos: false,
+			});
+			assert.ok(staleEval.failures.some((f) => f.includes("agents/codex.md") && f.includes("outdated official template")));
+
+			// Customized codex.md with nonexistent model fails even though it's customized
+			fs.writeFileSync(
+				path.join(tmp, "agents", "codex.md"),
+				"---\nname: codex\nmodel: openai-codex/missing-model:medium\n---\ncustom\n",
+			);
+			const brokenEval = evaluateCompanionDriftChecks({
+				companionDrift: inspectCompanionDrift({ agentDir: tmp, repoDir: root, piPackageDir: "" }),
+				modelRuntime: fakeRuntime,
+				expectCompanion: true,
+				expectMythos: false,
+			});
+			assert.ok(brokenEval.failures.some((f) => f.includes("does not resolve in ModelRuntime")));
+
+			// Customized codex.md omitting model + customized fable.md with valid model -> warnings only, zero failures
+			fs.writeFileSync(path.join(tmp, "agents", "codex.md"), "---\nname: codex\n---\ncustom\n");
+			fs.writeFileSync(
+				path.join(tmp, "agents", "fable.md"),
+				fs
+					.readFileSync(path.join(root, "docs", "pi-setup", "agents", "fable.md"), "utf8")
+					.replace("tools: read, bash, edit, write, grep, find, ls", "tools: read, grep, find, ls"),
+			);
+			const customEval = evaluateCompanionDriftChecks({
+				companionDrift: inspectCompanionDrift({ agentDir: tmp, repoDir: root, piPackageDir: "" }),
+				modelRuntime: fakeRuntime,
+				expectCompanion: true,
+				expectMythos: false,
+			});
+			assert.deepEqual(customEval.failures, []);
+			assert.ok(customEval.warnings.some((w) => w.includes("omits frontmatter model")));
+			assert.ok(customEval.warnings.some((w) => w.includes("agents/fable.md is customized")));
+		} finally {
+			fs.rmSync(tmp, { recursive: true, force: true });
+		}
+	});
+
+	it("sync-pi-setup upgrades stale official agents/models safely, preserves customizations, and stays idempotent", () => {
+		const tmp = makeTempDir();
+		const root = fileURLToPath(new URL("..", import.meta.url));
+		try {
+			const agentDir = path.join(tmp, "agent");
+			fs.mkdirSync(path.join(agentDir, "agents"), { recursive: true });
+			// 1. Stale 0.7.x codex.md (should upgrade + back up)
+			fs.writeFileSync(path.join(agentDir, "agents", "codex.md"), OLD_07X_CODEX_MD);
+			// 2. Customized fable.md with narrowed tools (must remain untouched)
+			const customFable = fs
+				.readFileSync(path.join(root, "docs", "pi-setup", "agents", "fable.md"), "utf8")
+				.replace("tools: read, bash, edit, write, grep, find, ls", "tools: read, grep, find, ls");
+			fs.writeFileSync(path.join(agentDir, "agents", "fable.md"), customFable);
+			// 3. Already-present stale official mythos.md (should upgrade even without --include-mythos)
+			const staleMythos = "---\nname: mythos\nmodel: anthropic/claude-mythos-5-1:xhigh\n---\n<!-- managed-by: ping-expert SETUP_PI.md -->\n";
+			fs.writeFileSync(path.join(agentDir, "agents", "mythos.md"), staleMythos);
+			// 4. models.json with stale official gpt-6.3-astra (different indentation) + customized mythos + other provider
+			const staleAstra = { id: "gpt-6.3-astra", api: "openai-codex-responses", contextWindow: 128000 };
+			const customMythosModel = { id: "claude-mythos-5-2", api: "anthropic-messages", contextWindow: 500000 };
+			fs.writeFileSync(
+				path.join(agentDir, "models.json"),
+				JSON.stringify(
+					{
+						providers: {
+							"openai-codex": { models: [staleAstra, { id: "other-codex" }] },
+							anthropic: { models: [customMythosModel] },
+							custom: { baseUrl: "https://example.invalid", models: [] },
+						},
+					},
+					null,
+					4,
+				),
+			);
+			fs.writeFileSync(
+				path.join(agentDir, SETUP_STATE_FILENAME),
+				JSON.stringify({
+					version: 1,
+					agent_templates: { "mythos.md": sha256Text(staleMythos) },
+					model_entries: { "openai-codex/gpt-6.3-astra": sha256CanonicalJson(staleAstra) },
+				}),
+			);
+
+			// Dry-run does not modify files or create backups
+			const dryRun = runSync({
+				agentDir,
+				repoDir: root,
+				skipSubagent: true,
+				skipAstraModel: true, // existing stale official entry must STILL plan upgrade!
+				apply: false,
+			});
+			assert.equal(dryRun.ok, true);
+			assert.equal(dryRun.mode, "check");
+			assert.equal(dryRun.backupDir, null);
+			assert.equal(dryRun.agents.items["codex.md"].action, "upgrade");
+			assert.equal(dryRun.agents.items["fable.md"].action, "skip-customized");
+			assert.equal(dryRun.agents.items["mythos.md"].action, "upgrade");
+			assert.equal(dryRun.models.items["openai-codex/gpt-6.3-astra"].action, "upgrade");
+			assert.equal(dryRun.models.items["anthropic/claude-mythos-5-2"].action, "skip-customized");
+			assert.equal(fs.existsSync(path.join(agentDir, "backups")), false);
+
+			// Apply performs backups and upgrades safely
+			const applied = runSync({
+				agentDir,
+				repoDir: root,
+				skipSubagent: true,
+				skipAstraModel: true,
+				apply: true,
+			});
+			assert.equal(applied.ok, true);
+			assert.ok(applied.backupDir && fs.existsSync(applied.backupDir));
+			assert.ok(fs.existsSync(path.join(applied.backupDir, "agents", "codex.md")));
+			assert.ok(fs.existsSync(path.join(applied.backupDir, "agents", "mythos.md")));
+			assert.ok(fs.existsSync(path.join(applied.backupDir, "models.json")));
+			assert.equal(
+				sha256FileNormalized(path.join(agentDir, "agents", "codex.md")),
+				COMPANION_MANIFEST.agents["codex.md"].currentSha256,
+			);
+			assert.equal(
+				sha256FileNormalized(path.join(agentDir, "agents", "mythos.md")),
+				COMPANION_MANIFEST.agents["mythos.md"].currentSha256,
+			);
+			assert.equal(fs.readFileSync(path.join(agentDir, "agents", "fable.md"), "utf8"), customFable);
+
+			const updatedModels = JSON.parse(fs.readFileSync(path.join(agentDir, "models.json"), "utf8"));
+			const astraEntry = updatedModels.providers["openai-codex"].models.find((m: any) => m.id === "gpt-6.3-astra");
+			assert.equal(
+				sha256CanonicalJson(astraEntry),
+				COMPANION_MANIFEST.models["openai-codex/gpt-6.3-astra"].currentCanonicalSha256,
+			);
+			assert.ok(updatedModels.providers["openai-codex"].models.some((m: any) => m.id === "other-codex"));
+			assert.deepEqual(updatedModels.providers.anthropic.models, [customMythosModel]);
+			assert.deepEqual(updatedModels.providers.custom, { baseUrl: "https://example.invalid", models: [] });
+
+			// Recorded state only tracks verified official templates/entries, never customized ones
+			const state = JSON.parse(fs.readFileSync(path.join(agentDir, SETUP_STATE_FILENAME), "utf8"));
+			assert.equal(state.agent_templates["codex.md"], COMPANION_MANIFEST.agents["codex.md"].currentSha256);
+			assert.equal(state.agent_templates["fable.md"], undefined);
+			assert.equal(
+				state.model_entries["openai-codex/gpt-6.3-astra"],
+				COMPANION_MANIFEST.models["openai-codex/gpt-6.3-astra"].currentCanonicalSha256,
+			);
+			assert.equal(state.model_entries["anthropic/claude-mythos-5-2"], undefined);
+
+			// Second apply is idempotent: no new backup directory and no state rewrite
+			const second = runSync({ agentDir, repoDir: root, skipSubagent: true, apply: true });
+			assert.equal(second.ok, true);
+			assert.equal(second.backupDir, null);
+			assert.equal(second.stateWritten, false);
+			assert.equal(second.agents.items["codex.md"].action, "up-to-date");
+			assert.equal(second.models.items["openai-codex/gpt-6.3-astra"].action, "up-to-date");
+		} finally {
+			fs.rmSync(tmp, { recursive: true, force: true });
+		}
+	});
+
+	it("sync-pi-setup stages, patches, guards symlinks/unmanaged/local edits, and detects managed Pi layout", () => {
+		const tmp = makeTempDir();
+		try {
+			// Build a self-contained synthetic repo + Pi package fixture so Step 7 runs in CI without Pi installed
+			const fakeRepo = path.join(tmp, "repo");
+			const fakeDocs = path.join(fakeRepo, "docs", "pi-setup");
+			fs.mkdirSync(path.join(fakeDocs, "agents"), { recursive: true });
+			const origIndex = "import { discoverAgents } from './agents.ts';\nexport default function() {}\n";
+			const patchText = [
+				"--- a/index.ts",
+				"+++ b/index.ts",
+				"@@ -1,2 +1,3 @@",
+				" import { discoverAgents } from './agents.ts';",
+				"+import { helper } from './subagent-companion.ts';",
+				" export default function() {}",
+				"",
+			].join("\n");
+			fs.writeFileSync(path.join(fakeDocs, COMPANION_MANIFEST.patchFile), patchText);
+			fs.writeFileSync(path.join(fakeDocs, COMPANION_MANIFEST.companionFile), "export const helper = 1;\n");
+
+			const agentDir = path.join(tmp, "agent");
+			const installRoot = path.join(agentDir, "install");
+			const relPkg = path.join(installRoot, "releases", "1.10.0", "node_modules", "@earendil-works", "pi-coding-agent");
+			fs.mkdirSync(path.join(relPkg, "examples", "extensions", "subagent"), { recursive: true });
+			fs.writeFileSync(path.join(installRoot, "current-version"), "1.10.0\n");
+			fs.writeFileSync(
+				path.join(relPkg, "package.json"),
+				JSON.stringify({ name: "@earendil-works/pi-coding-agent", version: "1.10.0" }),
+			);
+			fs.writeFileSync(path.join(relPkg, "examples", "extensions", "subagent", "index.ts"), origIndex);
+			fs.writeFileSync(path.join(relPkg, "examples", "extensions", "subagent", "agents.ts"), "export const a = 1;\n");
+			fs.writeFileSync(path.join(relPkg, "examples", "extensions", "subagent", "extra.ts"), "export const e = 1;\n");
+
+			const resolvedPkg = resolvePiPackageInfo({ agentDir, processEnv: {}, argv1: "" });
+			assert.equal(resolvedPkg?.version, "1.10.0");
+			assert.equal(resolvedPkg?.dir, relPkg);
+
+			// Fresh install via sync-pi-setup
+			const install = runSync({
+				agentDir,
+				repoDir: fakeRepo,
+				piPackageDir: relPkg,
+				skipAgents: true,
+				skipModels: true,
+				apply: true,
+			});
+			assert.equal(install.ok, true);
+			assert.equal(install.subagent.action, "install");
+			assert.equal(install.subagent.applied, true);
+			assert.ok(fs.existsSync(path.join(agentDir, "extensions", "subagent", "extra.ts")));
+			const marker = JSON.parse(
+				fs.readFileSync(path.join(agentDir, "extensions", "subagent", SUBAGENT_MARKER_FILENAME), "utf8"),
+			);
+			assert.ok(marker.upstream_files["extra.ts"]);
+			assert.ok(marker.installed_files["index.ts"]);
+
+			// Local hand-edit to installed index.ts is detected and NOT overwritten
+			fs.appendFileSync(path.join(agentDir, "extensions", "subagent", "index.ts"), "// my local edit\n");
+			fs.writeFileSync(path.join(fakeDocs, COMPANION_MANIFEST.companionFile), "export const helper = 2;\n");
+			const guarded = runSync({
+				agentDir,
+				repoDir: fakeRepo,
+				piPackageDir: relPkg,
+				skipAgents: true,
+				skipModels: true,
+				apply: true,
+			});
+			assert.equal(guarded.ok, true);
+			assert.equal(guarded.subagent.action, "skip-customized");
+			assert.match(fs.readFileSync(path.join(agentDir, "extensions", "subagent", "index.ts"), "utf8"), /my local edit/);
+
+			// Symlink guard
+			const symAgentDir = path.join(tmp, "sym-agent");
+			fs.mkdirSync(path.join(symAgentDir, "extensions"), { recursive: true });
+			fs.symlinkSync(path.join(relPkg, "examples", "extensions", "subagent"), path.join(symAgentDir, "extensions", "subagent"));
+			const symRes = runSync({
+				agentDir: symAgentDir,
+				repoDir: fakeRepo,
+				piPackageDir: relPkg,
+				skipAgents: true,
+				skipModels: true,
+				apply: true,
+			});
+			assert.equal(symRes.ok, true);
+			assert.equal(symRes.subagent.action, "skip-symlink");
+
+			// Unmanaged directory guard
+			const unmAgentDir = path.join(tmp, "unmanaged-agent");
+			fs.mkdirSync(path.join(unmAgentDir, "extensions", "subagent"), { recursive: true });
+			fs.writeFileSync(path.join(unmAgentDir, "extensions", "subagent", "index.ts"), "// custom\n");
+			const unmRes = runSync({
+				agentDir: unmAgentDir,
+				repoDir: fakeRepo,
+				piPackageDir: relPkg,
+				skipAgents: true,
+				skipModels: true,
+				apply: true,
+			});
+			assert.equal(unmRes.ok, true);
+			assert.equal(unmRes.subagent.action, "skip-unmanaged");
+		} finally {
+			fs.rmSync(tmp, { recursive: true, force: true });
+		}
+	});
+
+	it("enforces strict CLI args, symlink execution, symlink/mode preservation, fail-closed marker/state, and --upgrade-only", () => {
+		const tmp = makeTempDir();
+		const root = fileURLToPath(new URL("..", import.meta.url));
+		try {
+			// Strict CLI argument parsing
+			assert.equal(parseSyncArgs(["--unknown"]).ok, false);
+			assert.equal(parseSyncArgs(["--pi-package", "--apply"]).ok, false);
+			assert.equal(parseSyncArgs(["--apply=true"]).ok, false);
+			const inlineParsed = parseSyncArgs(["--agent-dir=/tmp/demo", "--pi-package=", "--upgrade-only", "--apply"]);
+			assert.equal(inlineParsed.ok, true);
+			if (inlineParsed.ok) {
+				assert.equal(inlineParsed.opts.piPackageDir, "");
+				assert.equal(inlineParsed.opts.upgradeOnly, true);
+				assert.equal(inlineParsed.opts.apply, true);
+			}
+			assert.equal(parseVerifyArgs(["--unknown"]).ok, false);
+			assert.equal(parseVerifyArgs(["--pi-package", "--expect-companion"]).ok, false);
+
+			// Spawning both CLIs through symlinks runs main() cleanly (and rejects unknown flags with exit 2)
+			const syncLink = path.join(tmp, "sync-link.mjs");
+			const verifyLink = path.join(tmp, "verify-link.mjs");
+			fs.symlinkSync(path.join(root, "docs", "pi-setup", "sync-pi-setup.mjs"), syncLink);
+			fs.symlinkSync(path.join(root, "docs", "pi-setup", "verify-pi-setup.mjs"), verifyLink);
+			const badSync = spawnSync(process.execPath, [syncLink, "--bogus"], { encoding: "utf8" });
+			assert.equal(badSync.status, 2);
+			assert.equal(JSON.parse(badSync.stderr).ok, false);
+			const badVerify = spawnSync(process.execPath, [verifyLink, "--bogus"], { encoding: "utf8" });
+			assert.equal(badVerify.status, 2);
+			assert.equal(JSON.parse(badVerify.stderr).ok, false);
+			const okSync = spawnSync(
+				process.execPath,
+				[syncLink, `--agent-dir=${path.join(tmp, "cli-agent")}`, "--skip-subagent", "--check"],
+				{ encoding: "utf8" },
+			);
+			assert.equal(okSync.status, 0);
+			assert.equal(JSON.parse(okSync.stdout).mode, "check");
+
+			// Providerless getModels() throwing does not crash resolveModelInRuntime
+			const throwingRuntime = {
+				getModel: () => undefined,
+				getModels: () => {
+					throw new Error("provider required");
+				},
+			};
+			assert.equal(resolveModelInRuntime(throwingRuntime, splitModelSpec("claude-fable-5-2")).resolved, false);
+
+			// Live & broken symlinks for agents/*.md and models.json are never clobbered
+			const symDir = path.join(tmp, "sym-files");
+			fs.mkdirSync(path.join(symDir, "agents"), { recursive: true });
+			const externalCodex = path.join(tmp, "dotfiles-codex.md");
+			fs.writeFileSync(externalCodex, OLD_07X_CODEX_MD);
+			fs.symlinkSync(externalCodex, path.join(symDir, "agents", "codex.md"));
+			fs.symlinkSync(path.join(tmp, "does-not-exist.md"), path.join(symDir, "agents", "fable.md"));
+			fs.symlinkSync(path.join(tmp, "does-not-exist-models.json"), path.join(symDir, "models.json"));
+			const symSync = runSync({ agentDir: symDir, repoDir: root, skipSubagent: true, apply: true });
+			assert.equal(symSync.agents.items["codex.md"].action, "skip-symlink");
+			assert.equal(symSync.agents.items["fable.md"].action, "skip-symlink");
+			assert.equal(symSync.models.action, "skip-symlink");
+			assert.equal(fs.lstatSync(path.join(symDir, "agents", "codex.md")).isSymbolicLink(), true);
+			assert.equal(fs.lstatSync(path.join(symDir, "agents", "fable.md")).isSymbolicLink(), true);
+			assert.equal(fs.lstatSync(path.join(symDir, "models.json")).isSymbolicLink(), true);
+
+			// Restrictive 0o600 permissions on models.json are preserved on upgrade
+			const permDir = path.join(tmp, "perm-agent");
+			fs.mkdirSync(permDir, { recursive: true });
+			const staleAstra = { id: "gpt-6.3-astra", api: "openai-codex-responses", contextWindow: 128000 };
+			const modelsPath = path.join(permDir, "models.json");
+			fs.writeFileSync(modelsPath, JSON.stringify({ providers: { "openai-codex": { models: [staleAstra] } } }), {
+				mode: 0o600,
+			});
+			fs.chmodSync(modelsPath, 0o600);
+			fs.writeFileSync(
+				path.join(permDir, SETUP_STATE_FILENAME),
+				JSON.stringify({
+					version: 1,
+					agent_templates: {},
+					model_entries: { "openai-codex/gpt-6.3-astra": sha256CanonicalJson(staleAstra) },
+				}),
+			);
+			const permSync = runSync({
+				agentDir: permDir,
+				repoDir: root,
+				skipSubagent: true,
+				skipAgents: true,
+				apply: true,
+			});
+			assert.equal(permSync.ok, true);
+			assert.equal(permSync.models.applied, true);
+			if (process.platform !== "win32") {
+				assert.equal(fs.statSync(modelsPath).mode & 0o777, 0o600);
+			}
+
+			// Partial structureError in models.json must NOT record unapplied hashes in state
+			const structDir = path.join(tmp, "struct-err");
+			fs.mkdirSync(structDir, { recursive: true });
+			const badModelsRaw = JSON.stringify({
+				providers: { anthropic: { models: "not-an-array" } },
+			});
+			fs.writeFileSync(path.join(structDir, "models.json"), badModelsRaw);
+			const structRes = runSync({
+				agentDir: structDir,
+				repoDir: root,
+				skipSubagent: true,
+				skipAgents: true,
+				includeMythos: true,
+				apply: true,
+			});
+			assert.equal(structRes.ok, false);
+			assert.equal(structRes.models.applied, false);
+			assert.equal(structRes.models.items["openai-codex/gpt-6.3-astra"].applied, false);
+			assert.equal(fs.readFileSync(path.join(structDir, "models.json"), "utf8"), badModelsRaw);
+			assert.equal(fs.existsSync(path.join(structDir, SETUP_STATE_FILENAME)), false);
+
+			// Unsupported setup state version is preserved untouched (never overwritten)
+			const badStateDir = path.join(tmp, "bad-state");
+			fs.mkdirSync(badStateDir, { recursive: true });
+			const futureState = JSON.stringify({ version: 99, agent_templates: {} });
+			fs.writeFileSync(path.join(badStateDir, SETUP_STATE_FILENAME), futureState);
+			const badStateRes = runSync({
+				agentDir: badStateDir,
+				repoDir: root,
+				skipSubagent: true,
+				skipModels: true,
+				apply: true,
+			});
+			assert.equal(badStateRes.stateWritten, false);
+			assert.equal(fs.readFileSync(path.join(badStateDir, SETUP_STATE_FILENAME), "utf8"), futureState);
+
+			// --upgrade-only upgrades stale codex.md without creating absent fable.md or models.json
+			const upgDir = path.join(tmp, "upgrade-only");
+			fs.mkdirSync(path.join(upgDir, "agents"), { recursive: true });
+			fs.writeFileSync(path.join(upgDir, "agents", "codex.md"), OLD_07X_CODEX_MD);
+			const upgRes = runSync({
+				agentDir: upgDir,
+				repoDir: root,
+				skipSubagent: true,
+				upgradeOnly: true,
+				apply: true,
+			});
+			assert.equal(upgRes.ok, true);
+			assert.equal(upgRes.agents.items["codex.md"].action, "upgrade");
+			assert.equal(upgRes.agents.items["fable.md"].action, "skip-upgrade-only");
+			assert.equal(upgRes.models.items["openai-codex/gpt-6.3-astra"].action, "skip-upgrade-only");
+			assert.equal(fs.existsSync(path.join(upgDir, "agents", "fable.md")), false);
+			assert.equal(fs.existsSync(path.join(upgDir, "models.json")), false);
+
+			// Invalid marker fails closed; invalid --pi-package fails even on up-to-date subagent; failed patch suppresses repeat nag
+			const subEdge = path.join(tmp, "sub-edge");
+			const subDir = path.join(subEdge, "extensions", "subagent");
+			fs.mkdirSync(subDir, { recursive: true });
+			fs.writeFileSync(path.join(subDir, SUBAGENT_MARKER_FILENAME), "{corrupt");
+			fs.writeFileSync(path.join(subDir, "index.ts"), "// keep me\n");
+			const invalidMarkerRes = runSync({
+				agentDir: subEdge,
+				repoDir: root,
+				piPackageDir: path.join(tmp, "nonexistent"),
+				skipAgents: true,
+				skipModels: true,
+				apply: true,
+			});
+			assert.equal(invalidMarkerRes.ok, false);
+			assert.equal(invalidMarkerRes.subagent.action, "error-invalid-marker");
+			assert.equal(fs.readFileSync(path.join(subDir, "index.ts"), "utf8"), "// keep me\n");
+
+			// Valid up-to-date marker + explicit invalid --pi-package must fail instead of returning up-to-date
+			fs.writeFileSync(
+				path.join(subDir, "agents.ts"),
+				"export const a = 1;\n",
+			);
+			fs.copyFileSync(
+				path.join(root, "docs", "pi-setup", "subagent-companion.ts"),
+				path.join(subDir, "subagent-companion.ts"),
+			);
+			fs.writeFileSync(
+				path.join(subDir, SUBAGENT_MARKER_FILENAME),
+				JSON.stringify({
+					pi_version: "1.9.0",
+					upstream_index_sha256: COMPANION_MANIFEST.testedUpstreamIndexSha256,
+					upstream_agents_sha256: COMPANION_MANIFEST.testedUpstreamAgentsSha256,
+					installed_files: {
+						"index.ts": sha256FileNormalized(path.join(subDir, "index.ts")),
+						"agents.ts": sha256FileNormalized(path.join(subDir, "agents.ts")),
+						"subagent-companion.ts": sha256FileNormalized(path.join(subDir, "subagent-companion.ts")),
+					},
+					patch_sha256: COMPANION_MANIFEST.patchSha256,
+					companion_sha256: COMPANION_MANIFEST.companionSha256,
+				}),
+			);
+			const invalidPkgRes = runSync({
+				agentDir: subEdge,
+				repoDir: root,
+				piPackageDir: path.join(tmp, "not-a-pi-pkg"),
+				skipAgents: true,
+				skipModels: true,
+				apply: false,
+			});
+			assert.equal(invalidPkgRes.ok, false);
+			assert.equal(invalidPkgRes.subagent.action, "error-no-pi-package");
+
+			// Unpatchable upstream Pi leaves existing subagent untouched and records failed_patch to suppress startup nag
+			const unpatchablePi = makeFakePiPackage(tmp, "2.0.0", {
+				"index.ts": "// completely rewritten upstream\n",
+				"agents.ts": "export const a = 1;\n",
+			});
+			const failPatchRes = runSync({
+				agentDir: subEdge,
+				repoDir: root,
+				piPackageDir: unpatchablePi,
+				skipAgents: true,
+				skipModels: true,
+				apply: true,
+			});
+			assert.equal(failPatchRes.ok, false);
+			assert.equal(failPatchRes.subagent.action, "error-patch-failed");
+			assert.equal(fs.readFileSync(path.join(subDir, "index.ts"), "utf8"), "// keep me\n");
+			assert.equal(checkStartupCompanionDrift(subEdge, { repoDir: root, piPackageDir: unpatchablePi }), null);
+
+			// Legacy marker with hand-edited agents.ts or extra user file classifies as customized and is NOT overwritten
+			const legDir = path.join(tmp, "legacy-edit");
+			const legSub = path.join(legDir, "extensions", "subagent");
+			fs.mkdirSync(legSub, { recursive: true });
+			fs.writeFileSync(path.join(legSub, "index.ts"), "// patched\n");
+			fs.writeFileSync(path.join(legSub, "agents.ts"), "// hand-edited legacy agents.ts\n");
+			fs.copyFileSync(
+				path.join(root, "docs", "pi-setup", "subagent-companion.ts"),
+				path.join(legSub, "subagent-companion.ts"),
+			);
+			fs.writeFileSync(
+				path.join(legSub, SUBAGENT_MARKER_FILENAME),
+				JSON.stringify({
+					pi_version: "1.9.0",
+					upstream_index_sha256: COMPANION_MANIFEST.testedUpstreamIndexSha256,
+					patch_sha256: COMPANION_MANIFEST.patchSha256,
+					companion_sha256: COMPANION_MANIFEST.companionSha256,
+				}),
+			);
+			const legDrift = inspectCompanionDrift({
+				agentDir: legDir,
+				repoDir: root,
+				piPackageDir: unpatchablePi,
+			});
+			assert.equal(legDrift.subagent.status, "customized");
+			assert.ok(legDrift.subagent.installedModifiedFiles.includes("agents.ts"));
+			const legSync = runSync({
+				agentDir: legDir,
+				repoDir: root,
+				piPackageDir: unpatchablePi,
+				skipAgents: true,
+				skipModels: true,
+				apply: true,
+			});
+			assert.equal(legSync.subagent.action, "skip-customized");
+			assert.match(fs.readFileSync(path.join(legSub, "agents.ts"), "utf8"), /hand-edited legacy/);
+		} finally {
+			fs.rmSync(tmp, { recursive: true, force: true });
+		}
 	});
 });

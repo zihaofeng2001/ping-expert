@@ -11,160 +11,433 @@
  * - models.json parses cleanly (built-in openai-codex models survive when
  *   gpt-6.3-astra is configured for the companion codex agent, and built-in
  *   claude-fable-5-2 survives when claude-mythos-5-2 is configured)
+ * - companion drift checks (extensions/subagent patch/companion/upstream files,
+ *   agents/*.md template staleness, customizations, and frontmatter model
+ *   resolution in ModelRuntime, plus models.json template drift)
  *
  * Usage:
  *   node verify-pi-setup.mjs \
  *     --pi-package /path/to/@earendil-works/pi-coding-agent \
  *     [--agent-dir /path/to/.pi/agent] \
+ *     [--repo-dir /path/to/ping-expert] \
  *     [--expect-companion] \
  *     [--expect-mythos]
  */
 
 import * as fs from "node:fs";
-import * as os from "node:os";
 import * as path from "node:path";
-import { pathToFileURL } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
+import { defaultRepoDir, expandTilde, inspectCompanionDrift } from "../../pi/companion-drift.mjs";
 
-function expandTilde(p) {
-	if (p === "~") return os.homedir();
-	if (p.startsWith("~/") || p.startsWith("~\\")) return path.join(os.homedir(), p.slice(2));
-	return p;
-}
-
-function parseArgs(argv) {
+export function parseArgs(argv) {
 	const opts = {
 		agentDir: path.resolve(expandTilde(process.env.PI_CODING_AGENT_DIR || "~/.pi/agent")),
 		piPackage: "",
+		repoDir: defaultRepoDir(),
 		expectCompanion: false,
 		expectMythos: false,
 	};
+	const valueFlags = new Set(["--agent-dir", "--pi-package", "--repo-dir"]);
+	const boolFlags = new Set(["--expect-companion", "--expect-mythos"]);
+
 	for (let i = 0; i < argv.length; i += 1) {
-		const arg = argv[i];
-		if (arg === "--agent-dir" && argv[i + 1]) {
-			opts.agentDir = path.resolve(expandTilde(argv[++i]));
-		} else if (arg === "--pi-package" && argv[i + 1]) {
-			opts.piPackage = path.resolve(expandTilde(argv[++i]));
-		} else if (arg === "--expect-companion") {
-			opts.expectCompanion = true;
-		} else if (arg === "--expect-mythos") {
-			opts.expectMythos = true;
+		const rawArg = argv[i];
+		let flag = rawArg;
+		let inlineValue;
+		const eqIdx = rawArg.indexOf("=");
+		if (rawArg.startsWith("--") && eqIdx !== -1) {
+			flag = rawArg.slice(0, eqIdx);
+			inlineValue = rawArg.slice(eqIdx + 1);
+		}
+		if (valueFlags.has(flag)) {
+			let value;
+			if (inlineValue !== undefined) {
+				value = inlineValue;
+			} else {
+				if (i + 1 >= argv.length) {
+					return { ok: false, error: `Missing value for ${flag}` };
+				}
+				const next = argv[i + 1];
+				if (next.startsWith("-")) {
+					return { ok: false, error: `Missing value for ${flag} (got flag ${next})` };
+				}
+				value = next;
+				i += 1;
+			}
+			if (flag === "--agent-dir") {
+				if (!value.trim()) return { ok: false, error: "--agent-dir must not be empty" };
+				opts.agentDir = path.resolve(expandTilde(value));
+			} else if (flag === "--repo-dir") {
+				if (!value.trim()) return { ok: false, error: "--repo-dir must not be empty" };
+				opts.repoDir = path.resolve(expandTilde(value));
+			} else if (flag === "--pi-package") {
+				opts.piPackage = value.trim() ? path.resolve(expandTilde(value)) : "";
+			}
+		} else if (boolFlags.has(flag)) {
+			if (inlineValue !== undefined) {
+				return { ok: false, error: `Flag ${flag} does not accept a value` };
+			}
+			if (flag === "--expect-companion") opts.expectCompanion = true;
+			else if (flag === "--expect-mythos") opts.expectMythos = true;
+		} else {
+			return { ok: false, error: `Unknown argument: ${rawArg}` };
 		}
 	}
-	return opts;
+	return { ok: true, opts };
 }
 
-const opts = parseArgs(process.argv.slice(2));
-if (!opts.piPackage || !fs.existsSync(path.join(opts.piPackage, "dist", "index.js"))) {
-	console.error(
-		JSON.stringify({
-			ok: false,
-			error: "Pass --pi-package pointing to @earendil-works/pi-coding-agent (with dist/index.js).",
-		}),
-	);
-	process.exit(2);
-}
-
-process.env.PI_CODING_AGENT_DIR = opts.agentDir;
-
-const piEntry = pathToFileURL(path.join(opts.piPackage, "dist", "index.js")).href;
-const { DefaultResourceLoader, SettingsManager, createAgentSession, SessionManager } = await import(piEntry);
-
-const cwd = process.cwd();
-const settingsManager = SettingsManager.create(cwd, opts.agentDir);
-const loader = new DefaultResourceLoader({
-	cwd,
-	agentDir: opts.agentDir,
-	settingsManager,
-});
-await loader.reload();
-
-const extRes = loader.getExtensions();
-const skillsRes = loader.getSkills();
-const loadedExtPaths = extRes.extensions.map((e) => e.path);
-const loadedSkillNames = skillsRes.skills.map((s) => s.name);
-
-const subagentErrors = extRes.errors.filter((e) =>
-	String(e.path || "").replace(/\\/g, "/").includes("/extensions/subagent/"),
-);
-const failures = [];
-
-if (extRes.errors.length > 0) {
-	failures.push(`Extension load errors: ${JSON.stringify(extRes.errors)}`);
-}
-if (!extRes.runtime.mcpServers.get("ping-expert")) {
-	failures.push("ping-expert MCP server was not registered by pi/extension.ts");
-}
-
-const ponytailExtLoaded = loadedExtPaths.some((p) => p.includes("@dietrichgebert/ponytail"));
-const ponytailSkillsLoaded = loadedSkillNames.filter((n) => n === "ponytail" || n.startsWith("ponytail-"));
-const subagentLoaded = loadedExtPaths.some((p) => p.replace(/\\/g, "/").endsWith("/extensions/subagent/index.ts"));
-const anthropicAuthLoaded = loadedExtPaths.some((p) => p.includes("@gotgenes/pi-anthropic-auth"));
-
-if (opts.expectCompanion) {
-	if (ponytailExtLoaded) failures.push("Ponytail extension loaded in main session (should be filtered out)");
-	if (ponytailSkillsLoaded.length > 0) {
-		failures.push(`Ponytail skills loaded in main session: ${ponytailSkillsLoaded.join(", ")}`);
+export function resolveModelInRuntime(modelRuntime, parsedSpec) {
+	if (!parsedSpec || !parsedSpec.valid) {
+		return { resolved: false, matchedModel: null };
 	}
-	if (!anthropicAuthLoaded) failures.push("@gotgenes/pi-anthropic-auth did not load");
-	if (!subagentLoaded) failures.push("extensions/subagent/index.ts did not load");
+	if (parsedSpec.provider) {
+		const exact = modelRuntime.getModel(parsedSpec.provider, parsedSpec.exactId);
+		if (exact) {
+			return { resolved: true, matchedModel: `${parsedSpec.provider}/${exact.id}` };
+		}
+		if (parsedSpec.strippedId && parsedSpec.strippedId !== parsedSpec.exactId) {
+			const stripped = modelRuntime.getModel(parsedSpec.provider, parsedSpec.strippedId);
+			if (stripped) {
+				return { resolved: true, matchedModel: `${parsedSpec.provider}/${stripped.id}` };
+			}
+		}
+		return { resolved: false, matchedModel: null };
+	}
+	let allModels = [];
+	try {
+		const raw = typeof modelRuntime.getModels === "function" ? modelRuntime.getModels() : [];
+		if (Array.isArray(raw)) allModels = raw;
+	} catch {
+		return { resolved: false, matchedModel: null };
+	}
+	const match = allModels.find(
+		(m) => m && (m.id === parsedSpec.exactId || (parsedSpec.strippedId && m.id === parsedSpec.strippedId)),
+	);
+	if (match) {
+		return { resolved: true, matchedModel: match.provider ? `${match.provider}/${match.id}` : match.id };
+	}
+	return { resolved: false, matchedModel: null };
 }
 
-const { session } = await createAgentSession({
-	cwd,
-	agentDir: opts.agentDir,
-	resourceLoader: loader,
-	sessionManager: SessionManager.inMemory(),
-	settingsManager,
-});
-await session.bindExtensions({ mode: "json" });
-const beforeRes = await session.extensionRunner.emitBeforeAgentStart(
-	{ prompt: "verify" },
-	{ cwd, sections: {} },
-);
-const sections = beforeRes?.systemPromptOptions?.sections || {};
-const modelsError = session.modelRuntime.getError();
-const hasMythos = Boolean(session.modelRuntime.getModel("anthropic", "claude-mythos-5-2"));
-const hasFable = Boolean(session.modelRuntime.getModel("anthropic", "claude-fable-5-2"));
-const hasAstra63 = Boolean(session.modelRuntime.getModel("openai-codex", "gpt-6.3-astra"));
-const hasOtherCodexModel = session.modelRuntime
-	.getModels("openai-codex")
-	.some((m) => m.id !== "gpt-6.3-astra");
+export function evaluateCompanionDriftChecks({ companionDrift, modelRuntime, expectCompanion, expectMythos }) {
+	const failures = [];
+	const warnings = [];
+	const agentModels = {};
+	const relevant = Boolean(expectCompanion || companionDrift.detected);
 
-if (modelsError) {
-	failures.push(`models.json error: ${modelsError}`);
-}
-if (opts.expectCompanion) {
-	if (!hasAstra63) failures.push("openai-codex/gpt-6.3-astra not found in ModelRuntime");
-	if (!hasOtherCodexModel) failures.push("built-in openai-codex models missing after models.json merge");
-}
-if (opts.expectMythos) {
-	if (!hasMythos) failures.push("anthropic/claude-mythos-5-2 not found in ModelRuntime");
-	if (!hasFable) failures.push("built-in anthropic/claude-fable-5-2 missing after models.json merge");
-}
-if (opts.expectCompanion && sections.ponytail) {
-	failures.push("sections.ponytail unexpectedly present in main session");
+	// 1. Managed extensions/subagent drift checks
+	const sub = companionDrift.subagent;
+	if (sub.status === "drifted") {
+		const msg = `extensions/subagent drifted (${sub.reasons.join("; ")}); run docs/pi-setup/sync-pi-setup.mjs --upgrade-only --apply`;
+		if (expectCompanion) failures.push(msg);
+		else warnings.push(msg);
+	} else if (sub.status === "invalid-marker") {
+		const msg = `extensions/subagent has an invalid .managed-by-ping-expert-setup marker (${sub.markerError}); inspect or move extensions/subagent manually`;
+		if (expectCompanion) failures.push(msg);
+		else warnings.push(msg);
+	} else if (sub.status === "customized") {
+		warnings.push(`extensions/subagent has local edits (${sub.reasons.join("; ")})`);
+	} else if (expectCompanion && (sub.status === "symlink" || sub.status === "unmanaged")) {
+		warnings.push(`extensions/subagent is ${sub.status} (not managed by ping-expert)`);
+	}
+	if (sub.untestedBase && (expectCompanion || sub.managed)) {
+		warnings.push("extensions/subagent was patched against an untested Pi upstream base");
+	}
+	if (expectCompanion && sub.managed && sub.upstreamUnknown) {
+		warnings.push("could not verify Pi upstream subagent files");
+	}
+
+	// 2. Agent templates & frontmatter model resolution
+	for (const agent of Object.values(companionDrift.agents)) {
+		const isRequired = Boolean(
+			expectCompanion && (agent.required || (agent.file === "mythos.md" && expectMythos)),
+		);
+		const shouldCheckPresent = Boolean(agent.exists && relevant);
+
+		let modelCheck = null;
+		if (agent.exists && !agent.brokenSymlink && agent.frontmatterValid && agent.parsedModel) {
+			modelCheck = resolveModelInRuntime(modelRuntime, agent.parsedModel);
+		}
+		agentModels[agent.file] = {
+			status: agent.status,
+			isSymlink: Boolean(agent.isSymlink),
+			brokenSymlink: Boolean(agent.brokenSymlink),
+			modelSpec: agent.modelSpec,
+			templateModel: agent.templateModel,
+			deprecatedModel: agent.deprecatedModel,
+			frontmatterValid: agent.frontmatterValid,
+			resolvedInRuntime: modelCheck ? modelCheck.resolved : null,
+			matchedModel: modelCheck ? modelCheck.matchedModel : null,
+		};
+
+		if (!agent.exists) {
+			if (isRequired) {
+				failures.push(`agents/${agent.file} is missing; run docs/pi-setup/sync-pi-setup.mjs --apply`);
+			}
+			continue;
+		}
+		if (agent.brokenSymlink) {
+			const msg = `agents/${agent.file} is a broken symlink`;
+			if (isRequired) failures.push(msg);
+			else if (shouldCheckPresent) warnings.push(msg);
+			continue;
+		}
+		if (agent.status === "unreadable" || !agent.frontmatterValid) {
+			const msg = `agents/${agent.file} has invalid frontmatter (${agent.frontmatterError || "unreadable"})`;
+			if (isRequired) failures.push(msg);
+			else if (shouldCheckPresent) warnings.push(msg);
+			continue;
+		}
+
+		if (agent.status === "stale-official") {
+			const detail =
+				agent.modelSpec && agent.modelSpec !== agent.templateModel
+					? ` (${agent.modelSpec} -> ${agent.templateModel})`
+					: "";
+			const msg = `agents/${agent.file} is on an outdated official template${detail}; run docs/pi-setup/sync-pi-setup.mjs --upgrade-only --apply`;
+			if (isRequired) failures.push(msg);
+			else if (shouldCheckPresent) warnings.push(msg);
+		} else if (agent.status === "symlink") {
+			if (agent.deprecatedModel) {
+				warnings.push(
+					`agents/${agent.file} is a symlink and still uses deprecated model ${agent.deprecatedModel} (template uses ${agent.templateModel})`,
+				);
+			} else if (shouldCheckPresent) {
+				warnings.push(`agents/${agent.file} is a symlink (not managed in place by ping-expert)`);
+			}
+		} else if (agent.status === "customized") {
+			if (agent.deprecatedModel) {
+				warnings.push(
+					`agents/${agent.file} is customized and still uses deprecated model ${agent.deprecatedModel} (template uses ${agent.templateModel})`,
+				);
+			} else if (agent.modelDiffersFromTemplate) {
+				warnings.push(
+					`agents/${agent.file} is customized (uses ${agent.modelSpec}; template uses ${agent.templateModel})`,
+				);
+			} else if (shouldCheckPresent) {
+				warnings.push(`agents/${agent.file} is customized (differs from official template)`);
+			}
+		}
+
+		if (agent.modelSpec && modelCheck && !modelCheck.resolved) {
+			if (isRequired && agent.parsedModel?.provider) {
+				failures.push(
+					`agents/${agent.file} configures model ${agent.modelSpec} which does not resolve in ModelRuntime (template uses ${agent.templateModel})`,
+				);
+			} else if (isRequired && !agent.parsedModel?.provider) {
+				warnings.push(
+					`agents/${agent.file} configures model ${agent.modelSpec} without a provider prefix and could not be matched in ModelRuntime`,
+				);
+			} else if (shouldCheckPresent) {
+				warnings.push(
+					`agents/${agent.file} configures model ${agent.modelSpec} which does not resolve in ModelRuntime`,
+				);
+			}
+		} else if (
+			!agent.modelSpec &&
+			(agent.status === "customized" || agent.status === "symlink") &&
+			shouldCheckPresent
+		) {
+			warnings.push(`agents/${agent.file} omits frontmatter model (inherits parent dispatch defaults)`);
+		}
+	}
+
+	// 3. models.json official template drift checks
+	if (companionDrift.models.brokenSymlink) {
+		const msg = "models.json is a broken symlink";
+		if (expectCompanion) failures.push(msg);
+		else if (relevant) warnings.push(msg);
+	} else {
+		if (companionDrift.models.isSymlink && relevant) {
+			warnings.push("models.json is a symlink (not modified in place by sync-pi-setup.mjs)");
+		}
+		for (const entry of Object.values(companionDrift.models.entries)) {
+			const isRequired = Boolean(
+				expectCompanion &&
+					(entry.required || (entry.key === "anthropic/claude-mythos-5-2" && expectMythos)),
+			);
+			if (entry.status === "stale-official") {
+				const msg = `models.json entry ${entry.key} is an outdated official template; run docs/pi-setup/sync-pi-setup.mjs --upgrade-only --apply`;
+				if (isRequired && !companionDrift.models.isSymlink) failures.push(msg);
+				else if (relevant) warnings.push(msg);
+			} else if (entry.status === "customized" && relevant) {
+				warnings.push(`models.json entry ${entry.key} is customized (differs from official template)`);
+			}
+		}
+	}
+
+	return { failures, warnings, agentModels };
 }
 
-await session.dispose();
+async function main() {
+	const parsed = parseArgs(process.argv.slice(2));
+	if (!parsed.ok) {
+		console.error(JSON.stringify({ ok: false, error: parsed.error }));
+		process.exit(2);
+	}
+	const opts = parsed.opts;
+	if (!opts.piPackage || !fs.existsSync(path.join(opts.piPackage, "dist", "index.js"))) {
+		console.error(
+			JSON.stringify({
+				ok: false,
+				error: "Pass --pi-package pointing to @earendil-works/pi-coding-agent (with dist/index.js).",
+			}),
+		);
+		process.exit(2);
+	}
 
-const report = {
-	ok: failures.length === 0,
-	agentDir: opts.agentDir,
-	extensionErrors: extRes.errors,
-	subagentErrors,
-	pingExpertRegistered: Boolean(extRes.runtime.mcpServers.get("ping-expert")),
-	anthropicAuthLoaded,
-	subagentLoaded,
-	ponytailExtLoaded,
-	ponytailSkillsLoaded,
-	sectionKeys: Object.keys(sections),
-	modelsError: modelsError ?? null,
-	hasFable,
-	hasMythos,
-	hasAstra63,
-	hasOtherCodexModel,
-	failures,
-};
+	process.env.PI_CODING_AGENT_DIR = opts.agentDir;
 
-console.log(JSON.stringify(report, null, 2));
-process.exit(report.ok ? 0 : 1);
+	const piEntry = pathToFileURL(path.join(opts.piPackage, "dist", "index.js")).href;
+	const { DefaultResourceLoader, SettingsManager, createAgentSession, SessionManager } = await import(piEntry);
+
+	const cwd = process.cwd();
+	const settingsManager = SettingsManager.create(cwd, opts.agentDir);
+	const loader = new DefaultResourceLoader({
+		cwd,
+		agentDir: opts.agentDir,
+		settingsManager,
+	});
+	await loader.reload();
+
+	const extRes = loader.getExtensions();
+	const skillsRes = loader.getSkills();
+	const loadedExtPaths = extRes.extensions.map((e) => e.path);
+	const loadedSkillNames = skillsRes.skills.map((s) => s.name);
+
+	const subagentErrors = extRes.errors.filter((e) =>
+		String(e.path || "").replace(/\\/g, "/").includes("/extensions/subagent/"),
+	);
+	const failures = [];
+	const warnings = [];
+
+	if (extRes.errors.length > 0) {
+		failures.push(`Extension load errors: ${JSON.stringify(extRes.errors)}`);
+	}
+	if (!extRes.runtime.mcpServers.get("ping-expert")) {
+		failures.push("ping-expert MCP server was not registered by pi/extension.ts");
+	}
+
+	const ponytailExtLoaded = loadedExtPaths.some((p) => p.includes("@dietrichgebert/ponytail"));
+	const ponytailSkillsLoaded = loadedSkillNames.filter((n) => n === "ponytail" || n.startsWith("ponytail-"));
+	const subagentLoaded = loadedExtPaths.some((p) => p.replace(/\\/g, "/").endsWith("/extensions/subagent/index.ts"));
+	const anthropicAuthLoaded = loadedExtPaths.some((p) => p.includes("@gotgenes/pi-anthropic-auth"));
+
+	if (opts.expectCompanion) {
+		if (ponytailExtLoaded) failures.push("Ponytail extension loaded in main session (should be filtered out)");
+		if (ponytailSkillsLoaded.length > 0) {
+			failures.push(`Ponytail skills loaded in main session: ${ponytailSkillsLoaded.join(", ")}`);
+		}
+		if (!anthropicAuthLoaded) failures.push("@gotgenes/pi-anthropic-auth did not load");
+		if (!subagentLoaded) failures.push("extensions/subagent/index.ts did not load");
+	}
+
+	const { session } = await createAgentSession({
+		cwd,
+		agentDir: opts.agentDir,
+		resourceLoader: loader,
+		sessionManager: SessionManager.inMemory(),
+		settingsManager,
+	});
+	await session.bindExtensions({ mode: "json" });
+	const beforeRes = await session.extensionRunner.emitBeforeAgentStart(
+		{ prompt: "verify" },
+		{ cwd, sections: {} },
+	);
+	const sections = beforeRes?.systemPromptOptions?.sections || {};
+	const modelsError = session.modelRuntime.getError();
+	const hasMythos = Boolean(session.modelRuntime.getModel("anthropic", "claude-mythos-5-2"));
+	const hasFable = Boolean(session.modelRuntime.getModel("anthropic", "claude-fable-5-2"));
+	const hasAstra63 = Boolean(session.modelRuntime.getModel("openai-codex", "gpt-6.3-astra"));
+	const hasOtherCodexModel = session.modelRuntime
+		.getModels("openai-codex")
+		.some((m) => m.id !== "gpt-6.3-astra");
+
+	if (modelsError) {
+		failures.push(`models.json error: ${modelsError}`);
+	}
+	if (opts.expectCompanion) {
+		if (!hasAstra63) failures.push("openai-codex/gpt-6.3-astra not found in ModelRuntime");
+		if (!hasOtherCodexModel) failures.push("built-in openai-codex models missing after models.json merge");
+	}
+	if (opts.expectMythos) {
+		if (!hasMythos) failures.push("anthropic/claude-mythos-5-2 not found in ModelRuntime");
+		if (!hasFable) failures.push("built-in anthropic/claude-fable-5-2 missing after models.json merge");
+	}
+	if (opts.expectCompanion && sections.ponytail) {
+		failures.push("sections.ponytail unexpectedly present in main session");
+	}
+
+	const companionDrift = inspectCompanionDrift({
+		agentDir: opts.agentDir,
+		repoDir: opts.repoDir,
+		piPackageDir: opts.piPackage,
+	});
+	const driftEval = evaluateCompanionDriftChecks({
+		companionDrift,
+		modelRuntime: session.modelRuntime,
+		expectCompanion: opts.expectCompanion,
+		expectMythos: opts.expectMythos,
+	});
+	failures.push(...driftEval.failures);
+	warnings.push(...driftEval.warnings);
+
+	await session.dispose();
+
+	const report = {
+		ok: failures.length === 0,
+		agentDir: opts.agentDir,
+		extensionErrors: extRes.errors,
+		subagentErrors,
+		pingExpertRegistered: Boolean(extRes.runtime.mcpServers.get("ping-expert")),
+		anthropicAuthLoaded,
+		subagentLoaded,
+		ponytailExtLoaded,
+		ponytailSkillsLoaded,
+		sectionKeys: Object.keys(sections),
+		modelsError: modelsError ?? null,
+		hasFable,
+		hasMythos,
+		hasAstra63,
+		hasOtherCodexModel,
+		agentModels: driftEval.agentModels,
+		companionDrift: {
+			detected: companionDrift.detected,
+			subagent: {
+				status: companionDrift.subagent.status,
+				managed: companionDrift.subagent.managed,
+				patchDrifted: companionDrift.subagent.patchDrifted,
+				companionDrifted: companionDrift.subagent.companionDrifted,
+				upstreamIndexDrifted: companionDrift.subagent.upstreamIndexDrifted,
+				upstreamAgentsDrifted: companionDrift.subagent.upstreamAgentsDrifted,
+				upstreamOtherDrifted: companionDrift.subagent.upstreamOtherDrifted,
+				installedModifiedFiles: companionDrift.subagent.installedModifiedFiles,
+				piVersionDiffers: companionDrift.subagent.piVersionDiffers,
+				installedPiVersion: companionDrift.subagent.installedPiVersion,
+				currentPiVersion: companionDrift.subagent.currentPiVersion,
+				untestedBase: companionDrift.subagent.untestedBase,
+			},
+			models: Object.fromEntries(
+				Object.entries(companionDrift.models.entries).map(([k, v]) => [k, v.status]),
+			),
+		},
+		warnings,
+		failures,
+	};
+
+	console.log(JSON.stringify(report, null, 2));
+	process.exit(report.ok ? 0 : 1);
+}
+
+function isExecutedAsMain() {
+	if (!process.argv[1]) return false;
+	try {
+		return fs.realpathSync(process.argv[1]) === fs.realpathSync(fileURLToPath(import.meta.url));
+	} catch {
+		return path.resolve(process.argv[1]) === path.resolve(fileURLToPath(import.meta.url));
+	}
+}
+
+if (isExecutedAsMain()) {
+	await main();
+}

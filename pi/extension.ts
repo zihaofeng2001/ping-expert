@@ -3,6 +3,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { fileURLToPath } from "node:url";
 import type { ExtensionAPI, McpStdioServerConfig } from "@earendil-works/pi-coding-agent";
+import { formatDriftWarning, inspectCompanionDrift } from "./companion-drift.mjs";
 
 export const SERVER_NAME = "ping-expert";
 export const ASK_TOOL = "mcp__ping_expert__ask_expert";
@@ -32,11 +33,13 @@ const ENV_KEY_RE = /^PING_EXPERT_[A-Z0-9_]+$/;
 const NON_NEGATIVE_INT_RE = /^\d+$/;
 
 export interface ResolvedConfig {
+	agentDir: string;
 	mcpConfig: McpStdioServerConfig;
 	waitSeconds: number;
 	timeoutSeconds: number;
 	proactive: boolean;
 	subagents: boolean;
+	checkDrift: boolean;
 	warnings: string[];
 }
 
@@ -196,13 +199,40 @@ export function resolveConfig(options?: {
 	};
 
 	return {
+		agentDir,
 		mcpConfig,
 		waitSeconds,
 		timeoutSeconds,
 		proactive: isSwitchOn(env.PING_EXPERT_PROACTIVE, true),
 		subagents: isSwitchOn(env.PING_EXPERT_SUBAGENTS, false),
+		checkDrift: isSwitchOn(env.PING_EXPERT_CHECK_DRIFT, true),
 		warnings,
 	};
+}
+
+export function checkStartupCompanionDrift(
+	agentDir: string,
+	options?: {
+		repoDir?: string;
+		piPackageDir?: string;
+		processEnv?: NodeJS.ProcessEnv;
+		argv1?: string;
+		allowPathFallback?: boolean;
+	},
+): string | null {
+	try {
+		const report = inspectCompanionDrift({
+			agentDir,
+			repoDir: options?.repoDir,
+			piPackageDir: options?.piPackageDir,
+			processEnv: options?.processEnv,
+			argv1: options?.argv1,
+			allowPathFallback: options?.allowPathFallback ?? false,
+		});
+		return formatDriftWarning(report, report.repoDir);
+	} catch {
+		return null;
+	}
 }
 
 export function buildPromptSection(options: { proactive: boolean; subagents: boolean }): string {
@@ -308,12 +338,20 @@ export default function pingExpertExtension(pi: ExtensionAPI) {
 	// the first prompt before connect completes we fall back to our config (an mcp.json enabled:false
 	// override clears on the second prompt). Upgrade if Pi adds a post-MCP-ready prompt hook.
 	let firstPrompt = true;
+	let driftChecked = false;
 
 	pi.on("session_start", (_event, ctx) => {
 		firstPrompt = true;
 		if (ctx.hasUI) {
 			for (const warning of startupWarnings) {
 				ctx.ui.notify(warning, "warning");
+			}
+			if (resolved.checkDrift && !driftChecked) {
+				driftChecked = true;
+				const driftWarning = checkStartupCompanionDrift(resolved.agentDir);
+				if (driftWarning) {
+					ctx.ui.notify(driftWarning, "warning");
+				}
 			}
 		}
 	});

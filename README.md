@@ -173,7 +173,10 @@ Installed as a single file: run the `curl` command from [Install](#install) agai
 
 Installed as a Pi package: run `pi update --extensions` (or `pi update
 git:github.com/zihaofeng2001/ping-expert` for this package only), then `/reload` or start
-a new Pi session.
+a new Pi session. If you also installed the optional Part B companion stack from
+[SETUP_PI.md](SETUP_PI.md), `pi/extension.ts` checks at session start whether your local
+`extensions/subagent/`, `agents/*.md`, or `models.json` templates drifted and prints the
+`sync-pi-setup.mjs --upgrade-only --apply` command to update them without overwriting customizations.
 
 Check the result with `ping-expert --version` (or, for a Pi-only install, `python3
 ~/.pi/agent/git/github.com/zihaofeng2001/ping-expert/ping_expert.py --version`). For

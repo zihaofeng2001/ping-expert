@@ -109,10 +109,10 @@ Then:
 
 Record `REPO_DIR`: the local path for a local install, or
 `$AGENT_DIR/git/github.com/zihaofeng2001/ping-expert` for a git install. In Part B and
-Step 10, read companion files from `$REPO_DIR/docs/pi-setup/` when present (if pinned to
-an older release tag that lacks `docs/pi-setup/`, fetch them from the same ref or
-`https://raw.githubusercontent.com/zihaofeng2001/ping-expert/main/docs/pi-setup/<file>`
-and note that in Step 10).
+Step 10, run the companion scripts directly from `$REPO_DIR/docs/pi-setup/` (they import
+`$REPO_DIR/pi/companion-drift.mjs`, so do not download individual `.mjs` files in
+isolation; if pinned to an older release tag that lacks `docs/pi-setup/sync-pi-setup.mjs`,
+update the package or point `REPO_DIR` at a current checkout and note that in Step 10).
 
 ### 3. Check `$AGENT_DIR/mcp.json` for overrides
 
@@ -206,15 +206,10 @@ or object form):
 This keeps `@dietrichgebert/ponytail` managed by `pi update` while preventing both its
 extension and its 6 skills from loading in main Pi sessions or non-Astra subagents.
 
-### 7. Install the Pi-local `subagent` extension
+### 7. Locate `PI_PKG_DIR` and `NODE_BIN`, and check built-in models
 
-First guard `$AGENT_DIR/extensions/subagent`:
-
-- If `test -L "$AGENT_DIR/extensions/subagent"` is true (symlink), **skip Step 7** and
-  report it (patching through a symlink would edit Pi's own installation).
-- If `$AGENT_DIR/extensions/subagent` exists and does **not** contain
-  `.managed-by-ping-expert-setup`, **skip Step 7** and report it so existing user
-  customizations are never overwritten.
+First locate a Node binary (`NODE_BIN`): prefer `command -v node`, falling back to Pi's
+bundled runtime `${XDG_DATA_HOME:-$HOME/.local/share}/pi-node/current/bin/node`.
 
 Locate Pi's `@earendil-works/pi-coding-agent` package directory (`PI_PKG_DIR`) and its
 bundled `examples/extensions/subagent` directory (try in order):
@@ -229,136 +224,114 @@ bundled `examples/extensions/subagent` directory (try in order):
    parent directories until `package.json` has `"name": "@earendil-works/pi-coding-agent"`,
    then verify `examples/extensions/subagent` beside it.
 
-Record `PI_PKG_DIR` for Step 10 as well. If no bundled `examples/extensions/subagent`
-directory is found, skip Step 7 and report it in Step 10.
+Record `PI_PKG_DIR` and `NODE_BIN` for Steps 8–10.
 
-Locate the companion assets:
-- `COMPANION="$REPO_DIR/docs/pi-setup/subagent-companion.ts"`
-- `PATCH="$REPO_DIR/docs/pi-setup/subagent-1.9.0.patch"`
+Before adding missing model entries to `$AGENT_DIR/models.json`, check whether Pi's
+built-in catalog already provides them **only when the entry is absent from
+`$AGENT_DIR/models.json`** (an existing stale official entry in `models.json` is always
+upgraded in place regardless of `pi --list-models`, because `pi --list-models` includes
+entries loaded from `models.json`):
 
-Check idempotency if `$AGENT_DIR/extensions/subagent/.managed-by-ping-expert-setup`
-already exists:
-- Compare the marker's recorded `pi_version`, `upstream_index_sha256`, `patch_sha256`, and
-  `companion_sha256` against the current `pi --version`, upstream `index.ts`, `$PATCH`,
-  and `$COMPANION`. If all four match, Step 7 is already up to date — leave
-  `$AGENT_DIR/extensions/subagent` untouched.
+- **`openai-codex/gpt-6.3-astra`**: if `$AGENT_DIR/models.json` does **not** already
+  contain `"id": "gpt-6.3-astra"` under `providers["openai-codex"].models`, run:
 
-Otherwise stage and patch in a fresh temporary directory (`STAGE_DIR="$(mktemp -d)"`):
-
-1. Copy `$PI_PKG_DIR/examples/extensions/subagent/index.ts` and `agents.ts`, plus
-   `$COMPANION` (as `subagent-companion.ts`), into `$STAGE_DIR`, and run
-   `chmod -R u+w "$STAGE_DIR"` in case bundled files are read-only.
-2. Compute `UPSTREAM_SHA` (SHA-256 of `$STAGE_DIR/index.ts`) and compare it against the
-   tested Pi 1.9.0 hash `530aeb84f0d5de60716c50b267bbe53a3b28824fab9534964f339b19b74ecfa0`.
-   Set `untested_base=true` if it differs (still proceed to the `git apply --check` gate
-   below, and report `"untested base"` in Step 10 if the patch applies).
-3. Inside `$STAGE_DIR`, run `git apply` with `GIT_CEILING_DIRECTORIES` set to
-   `$(dirname "$STAGE_DIR")` so an enclosing git worktree cannot hijack patch paths (never
-   use plain `patch`, which can prompt interactively):
-
-   ```bash
-   (
-     cd "$STAGE_DIR" &&
-     GIT_CEILING_DIRECTORIES="$(dirname "$STAGE_DIR")" git apply --check "$PATCH" &&
-     GIT_CEILING_DIRECTORIES="$(dirname "$STAGE_DIR")" git apply "$PATCH"
-   )
-   ```
-
-   Then confirm the patch actually modified `$STAGE_DIR/index.ts`:
-
-   ```bash
-   grep -q "subagent-companion" "$STAGE_DIR/index.ts"
-   ```
-
-   If either command fails, delete `$STAGE_DIR`, leave `$AGENT_DIR/extensions/subagent`
-   untouched, and report the Pi version and mismatch in Step 10. Do **not** improvise a
-   manual merge.
-4. Write `$STAGE_DIR/.managed-by-ping-expert-setup` as JSON containing `pi_version`,
-   `upstream_index_sha256`, `untested_base`, `patch_sha256`, and `companion_sha256`.
-5. Run `mkdir -p "$AGENT_DIR/extensions"`. If a previous managed
-   `$AGENT_DIR/extensions/subagent` exists, move it to
-   `$AGENT_DIR/backups/ping-expert-setup-<timestamp>/subagent`, then move `$STAGE_DIR` to
-   `$AGENT_DIR/extensions/subagent`.
-
-### 8. Install user subagent definitions under `$AGENT_DIR/agents/`
-
-Run `mkdir -p "$AGENT_DIR/agents"`. Copy from `$REPO_DIR/docs/pi-setup/agents/`:
-
-- Always: `codex.md` and `fable.md`.
-- **Opt-in only**: `mythos.md`, only if the user explicitly asked for Claude Mythos
-  (Mythos requires approved Anthropic organization access).
-
-For each target `$AGENT_DIR/agents/<name>.md`:
-- If the file does **not** exist, create it.
-- If the file **already exists**, leave it untouched (even if it carries our marker, so
-  safety edits such as narrowing `tools:` on `fable.md` are never overwritten on a
-  re-run). If its contents differ from the template, note that in Step 10.
-
-### 9. Ensure `gpt-6.3-astra` (and optional `claude-mythos-5-2`) in `$AGENT_DIR/models.json`
-
-Whenever creating or merging into `$AGENT_DIR/models.json`:
-- If `$AGENT_DIR/models.json` does not exist yet, create it with this minimal wrapper
-  (never add top-level `baseUrl`, `api`, or `apiKey` on `providers["openai-codex"]` or
-  `providers["anthropic"]`, so Pi merges cleanly into each built-in provider catalog
-  without wiping built-in models):
-
-  ```json
-  {
-    "$schema": "https://pi.dev/schemas/models.schema.json",
-    "providers": {
-      "openai-codex": {
-        "models": [
-          "<model object from docs/pi-setup/models.astra63.json>"
-        ]
-      }
-    }
-  }
+  ```bash
+  PI_CODING_AGENT_DIR="$AGENT_DIR" pi auth check --provider openai-codex
   ```
 
-- If `$AGENT_DIR/models.json` already exists, back it up to
-  `$AGENT_DIR/backups/ping-expert-setup-<timestamp>/` before writing (only if keys
-  actually change), merge with `python3` without touching other providers or keys, and
-  re-parse JSON.
+  If auth exits `0` (`ready`) and
+  `PI_CODING_AGENT_DIR="$AGENT_DIR" pi --list-models openai-codex` already lists
+  `gpt-6.3-astra`, record `--skip-astra-model` for Step 8.
+- **`anthropic/claude-mythos-5-2` (opt-in only — only if the user explicitly asked for Claude Mythos)**:
+  if `$AGENT_DIR/models.json` does **not** already contain `"id": "claude-mythos-5-2"`
+  under `providers["anthropic"].models`, run:
 
-1. **`openai-codex/gpt-6.3-astra` (required for Part B's `codex.md` unless already built in):**
-   - Check Codex auth status non-interactively:
+  ```bash
+  PI_CODING_AGENT_DIR="$AGENT_DIR" pi auth check --provider anthropic
+  ```
 
-     ```bash
-     PI_CODING_AGENT_DIR="$AGENT_DIR" pi auth check --provider openai-codex
-     ```
+  (`pi --list-models` hides unauthenticated providers, so only treat it as authoritative
+  when `pi auth check --provider anthropic` exits `0`.) If auth is `ready` and
+  `PI_CODING_AGENT_DIR="$AGENT_DIR" pi --list-models anthropic` already lists
+  `claude-mythos-5-2`, record `--skip-mythos-model` for Step 8.
 
-   - If `openai-codex` auth is `ready` and
-     `PI_CODING_AGENT_DIR="$AGENT_DIR" pi --list-models openai-codex` already includes
-     `gpt-6.3-astra`, skip adding it — Pi's built-in catalog already provides it.
-   - Otherwise read `$REPO_DIR/docs/pi-setup/models.astra63.json` (or fetch
-     `https://raw.githubusercontent.com/zihaofeng2001/ping-expert/main/docs/pi-setup/models.astra63.json`)
-     and add that model object to `providers["openai-codex"].models` in
-     `$AGENT_DIR/models.json` (skip if an entry with `"id": "gpt-6.3-astra"` already
-     exists).
+### 8. Sync `extensions/subagent/`, `agents/*.md`, and `models.json`
 
-2. **`anthropic/claude-mythos-5-2` (opt-in only — run only if the user explicitly asked for Claude Mythos):**
-   - Check Anthropic auth status non-interactively:
+Use the deterministic helper `$REPO_DIR/docs/pi-setup/sync-pi-setup.mjs` (it shares the
+exact same manifest and canonical hashing logic as `pi/extension.ts` and
+`verify-pi-setup.mjs`). Run a dry-run (`--check`, the default) first if you want to
+preview the plan, then run with `--apply`:
 
-     ```bash
-     PI_CODING_AGENT_DIR="$AGENT_DIR" pi auth check --provider anthropic
-     ```
+```bash
+"$NODE_BIN" "$REPO_DIR/docs/pi-setup/sync-pi-setup.mjs" \
+  --agent-dir "$AGENT_DIR" \
+  --pi-package "$PI_PKG_DIR" \
+  [--include-mythos] \
+  [--skip-astra-model] \
+  [--skip-mythos-model] \
+  --apply
+```
 
-     `pi --list-models` hides unauthenticated providers, so only treat `pi --list-models`
-     as authoritative when `pi auth check --provider anthropic` exits `0` (`ready`).
-   - If Anthropic auth is `ready` and
-     `PI_CODING_AGENT_DIR="$AGENT_DIR" pi --list-models anthropic` already includes
-     `claude-mythos-5-2`, skip adding it — Pi's built-in catalog already provides it.
-   - Otherwise read `$REPO_DIR/docs/pi-setup/models.mythos.json` (or fetch
-     `https://raw.githubusercontent.com/zihaofeng2001/ping-expert/main/docs/pi-setup/models.mythos.json`)
-     and add that model object to `providers["anthropic"].models` in
-     `$AGENT_DIR/models.json` (skip if an entry with `"id": "claude-mythos-5-2"` already
-     exists).
+Pass `--include-mythos` **only** if the user explicitly asked for Claude Mythos (Mythos
+requires approved Anthropic organization access). If `mythos.md` or
+`anthropic/claude-mythos-5-2` already exists on disk as an unmodified outdated official
+template, `sync-pi-setup.mjs` upgrades it in place even without `--include-mythos`, while
+never creating opt-in Mythos files unless `--include-mythos` is passed.
 
-3. Step 10.2's `verify-pi-setup.mjs --expect-companion` (plus `--expect-mythos` only if
-   Step 9.2 ran) verifies `gpt-6.3-astra` alongside built-in `openai-codex` models (and
-   `claude-mythos-5-2` alongside built-in `claude-fable-5-2`) in Pi's `ModelRuntime` even
-   before `pi auth login`. If any expected or built-in model is missing or `modelsError`
-   is non-null, restore the `models.json` backup and report the error.
+What `sync-pi-setup.mjs --apply` touches, skips, and backs up:
+
+- **`$AGENT_DIR/extensions/subagent/`**:
+  - Skips if `extensions/subagent` is a symlink (never patches Pi's own install), exists
+    without `.managed-by-ping-expert-setup` (unmanaged user extension), or has locally
+    hand-edited files relative to `installed_files` recorded in the marker.
+  - Skips rebuild when all content hashes (`patch_sha256`, `companion_sha256`, and all
+    upstream `examples/extensions/subagent/*.ts` files) already match — even if Pi's
+    version string bumped with identical upstream files.
+  - Otherwise stages all upstream `examples/extensions/subagent/*.ts` files plus
+    `docs/pi-setup/subagent-companion.ts` in a temporary directory, gates on
+    `git apply --check` with `GIT_CEILING_DIRECTORIES` isolated, verifies `index.ts`
+    references `subagent-companion`, records `upstream_files` and `installed_files` in
+    `.managed-by-ping-expert-setup` (setting `untested_base: true` if upstream `index.ts`
+    or `agents.ts` differs from the tested Pi 1.9.0 base), backs up any prior managed copy
+    to `$AGENT_DIR/backups/ping-expert-setup-<timestamp>/subagent`, and swaps the staged
+    directory into place safely (including across filesystems such as `/tmp` -> NFS `$HOME`).
+    If `git apply` fails, it leaves `$AGENT_DIR/extensions/subagent` untouched; do **not**
+    improvise a manual merge.
+- **`$AGENT_DIR/agents/{codex,fable,mythos}.md`**:
+  - Missing target: installs the official template from `$REPO_DIR/docs/pi-setup/agents/`.
+  - Matches current template SHA-256: leaves untouched (`up-to-date`).
+  - Matches a known prior official template SHA-256 (from `pi/companion-drift.mjs` or
+    `$AGENT_DIR/.ping-expert-pi-setup.json`): backs up the old file to
+    `$AGENT_DIR/backups/ping-expert-setup-<timestamp>/agents/` and upgrades it in place.
+  - Differs from all official template hashes (customized, e.g. narrowed `tools:` on
+    `fable.md` or pre-marker manual files): leaves untouched and reports a warning
+    (calling out deprecated historical models such as `openai-codex/gpt-6.2-astra`).
+- **`$AGENT_DIR/models.json`**:
+  - Inspects existing entries **first** using recursive key-sorted canonical JSON SHA-256
+    so formatting/indentation differences do not cause false mismatches.
+  - Existing entry matching current template: `up-to-date`. Existing unmodified stale
+    official entry: backs up `models.json` and updates that entry in place while keeping
+    all other providers and models untouched. Customized entry: left untouched with a
+    warning. Malformed `models.json`: left untouched and reported as an error.
+  - Absent entry (unless skipped via `--skip-astra-model` / `--skip-mythos-model` or
+    opt-in Mythos without `--include-mythos`): merges the minimal provider entry
+    (never adding top-level `baseUrl`, `api`, or `apiKey` on `providers["openai-codex"]`
+    or `providers["anthropic"]` so built-in models survive), validates JSON by re-parsing
+    after write, and records verified official hashes in
+    `$AGENT_DIR/.ping-expert-pi-setup.json` (never recording customized hashes).
+
+### 9. Check `sync-pi-setup.mjs` output before verification
+
+Inspect the JSON report printed by `sync-pi-setup.mjs --apply`:
+- Confirm `ok: true` (if `errors` is non-empty, stop modifying the failed target and report
+  the exact error in Step 10).
+- Note any `warnings` (for example `skip-customized` on an agent file whose `tools:` or
+  `model:` was edited, or `untested_base: true`) so you include them in Step 10.
+- Step 10.2's `verify-pi-setup.mjs --expect-companion` (plus `--expect-mythos` only if
+  `--include-mythos` ran) verifies `gpt-6.3-astra` alongside built-in `openai-codex`
+  models (and `claude-mythos-5-2` alongside built-in `claude-fable-5-2`) in Pi's
+  `ModelRuntime` even before `pi auth login`, as well as validating each agent's
+  frontmatter `model:` and confirming zero stale official templates remain.
 
 ---
 
@@ -377,10 +350,11 @@ Run:
    Confirm `ping-expert` is listed; if Part B ran, confirm `@gotgenes/pi-anthropic-auth`
    and `@dietrichgebert/ponytail (filtered)` are listed.
 
-2. Non-interactive extension, skill, and `models.json` load check (no LLM call):
-   Find a Node binary: prefer `command -v node`, falling back to Pi's bundled runtime
-   `${XDG_DATA_HOME:-$HOME/.local/share}/pi-node/current/bin/node`. If both Node and
-   `$PI_PKG_DIR/dist/index.js` exist, run `$REPO_DIR/docs/pi-setup/verify-pi-setup.mjs`:
+2. Non-interactive extension, skill, `models.json`, and companion drift check (no LLM call):
+   If Part B was skipped, locate `NODE_BIN` (`command -v node` or
+   `${XDG_DATA_HOME:-$HOME/.local/share}/pi-node/current/bin/node`) and `PI_PKG_DIR`
+   using the lookup in Step 7. If both `$NODE_BIN` and `$PI_PKG_DIR/dist/index.js` exist,
+   run `$REPO_DIR/docs/pi-setup/verify-pi-setup.mjs`:
 
    ```bash
    "$NODE_BIN" "$REPO_DIR/docs/pi-setup/verify-pi-setup.mjs" \
@@ -390,17 +364,26 @@ Run:
      [--expect-mythos]
    ```
 
-   (Pass `--expect-companion` if Part B ran, and `--expect-mythos` only if Step 9.2
-   (Claude Mythos) ran.)
-   - **Rollback rule**: only if `verify-pi-setup.mjs` ran and reported non-empty
-     `subagentErrors`, move `$AGENT_DIR/extensions/subagent` to
-     `$AGENT_DIR/backups/ping-expert-setup-<timestamp>/subagent-failed` so Pi still starts
-     cleanly, and report the error. Do **not** roll back if `node` itself was missing or
-     unsupported (just report that the load check could not run).
-   - If `verify-pi-setup.mjs` reports `modelsError`, `hasAstra63: false`,
-     `hasOtherCodexModel: false`, or (when `--expect-mythos` ran) `hasMythos: false` /
-     `hasFable: false` after Step 9 modified `models.json`, restore the `models.json`
-     backup and report the error.
+   (Pass `--expect-companion` if Part B ran, and `--expect-mythos` only if
+   `--include-mythos` ran in Step 8.)
+   - **Surgical rollback rules** (never trigger rollback on general drift failures in
+     `failures` alone):
+     - Only if Step 8 actually installed or upgraded `$AGENT_DIR/extensions/subagent` in
+       this run (`subagent.applied === true`) **and** `verify-pi-setup.mjs` reported
+       non-empty `subagentErrors`, move `$AGENT_DIR/extensions/subagent` to
+       `$AGENT_DIR/backups/ping-expert-setup-<timestamp>/subagent-failed` (and restore any
+       `subagent.backupPath` if upgrading a prior working copy) so Pi still starts cleanly,
+       and report the error. Never move an unmanaged or skipped `extensions/subagent`, and
+       do **not** roll back if `node` itself was missing or unsupported (just report that
+       the load check could not run).
+     - Only if Step 8 modified or created `$AGENT_DIR/models.json` in this run
+       (`models.applied === true`) **and** `verify-pi-setup.mjs` reports `modelsError`,
+       `hasAstra63: false`, `hasOtherCodexModel: false`, or (when `--expect-mythos` ran)
+       `hasMythos: false` / `hasFable: false`, restore `models.backupPath` (or remove the
+       newly created `$AGENT_DIR/models.json` if there was no prior file) and report the
+       error.
+   - Review both `failures` and `warnings` (including customized agent/model warnings and
+     any deprecated-model warning such as `openai-codex/gpt-6.2-astra`) and report them.
 
 3. `ping-expert` CLI sanity check:
 
@@ -423,8 +406,9 @@ Run:
 Then report to the user:
 
 - what was installed and where (`$AGENT_DIR`),
-- which files were created, modified, backed up, or skipped (and why, including any
-  `untested_base` note from Step 7 or existing agent `.md` files left untouched in Step 8),
+- which files were created, upgraded, backed up, or skipped (and why, including any
+  `untested_base` note, customized `agents/*.md` / `models.json` files left untouched, or
+  deprecated-model warnings from Step 8 / Step 10),
 - which peer advisor(s) and whether the Part B companion stack are enabled,
 - any `mcp.json` or `PING_EXPERT_SUBAGENTS` conflict found,
 - exact login commands for any provider whose `pi auth check` was not `ready` (for example
@@ -435,5 +419,8 @@ Then report to the user:
   an existing session) so package filtering, `models.json`, `extensions/subagent/`, and
   MCP server registration initialize cleanly,
 - that `pi update` updates `ping-expert`, `@gotgenes/pi-anthropic-auth`, and
-  `@dietrichgebert/ponytail`, while `$AGENT_DIR/extensions/subagent/` is a local patched
-  copy that should be refreshed by re-running `SETUP_PI.md` after upgrading Pi.
+  `@dietrichgebert/ponytail` immediately, while `pi/extension.ts` checks at session start
+  whether `$AGENT_DIR/extensions/subagent/`, `agents/*.md`, or `models.json` drifted after
+  a `ping-expert` or Pi upgrade and prints the exact
+  `node "$REPO_DIR/docs/pi-setup/sync-pi-setup.mjs" --agent-dir "$AGENT_DIR" [--pi-package "$PI_PKG_DIR"] --upgrade-only --apply`
+  command (opt out via `"PING_EXPERT_CHECK_DRIFT": "off"` in `$AGENT_DIR/ping-expert.json`).
