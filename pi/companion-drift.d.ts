@@ -13,6 +13,13 @@ export interface AgentManifestEntry {
 	historicalModels: string[];
 }
 
+export interface RetiredAgentManifestEntry {
+	name: string;
+	file: string;
+	sha256s: string[];
+	reason: string;
+}
+
 export interface ModelManifestEntry {
 	key: string;
 	provider: string;
@@ -31,6 +38,7 @@ export interface CompanionManifest {
 	companionFile: string;
 	companionSha256: string;
 	agents: Record<string, AgentManifestEntry>;
+	retiredAgents: Record<string, RetiredAgentManifestEntry>;
 	models: Record<string, ModelManifestEntry>;
 }
 
@@ -96,6 +104,21 @@ export interface AgentInspection {
 	modelDiffersFromTemplate: boolean;
 }
 
+export interface RetiredAgentInspection {
+	name: string;
+	file: string;
+	path: string;
+	exists: boolean;
+	isSymlink: boolean;
+	brokenSymlink: boolean;
+	parentSymlink: boolean;
+	status: "absent" | "symlink" | "unreadable" | "retired-official" | "customized";
+	hasManagedMarker: boolean;
+	sha256: string | null;
+	reason: string;
+	error: string | null;
+}
+
 export interface ModelEntryInspection {
 	key: string;
 	provider: string;
@@ -117,6 +140,7 @@ export interface CompanionDriftReport {
 	setupState: { exists: boolean; error: string | null; path: string };
 	subagent: SubagentInspection;
 	agents: Record<string, AgentInspection>;
+	retiredAgents: Record<string, RetiredAgentInspection>;
 	models: {
 		path: string;
 		exists: boolean;

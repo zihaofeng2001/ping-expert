@@ -11,19 +11,21 @@ the experts' takes, and tells you what it decided in its own words.
 | Antigravity (`agy`) | [Install](#quick-setup-with-antigravity) | [Upgrade](#agy-cli-and-rules) | With Codex installed: `run_subagent` → Codex CLI → GPT-6.3-Astra (`medium`), sandboxed |
 | Pi (`pi`) | [Install](#quick-setup-with-pi) | [Upgrade](#pi-package-and-local-subagents) | With the optional companion setup: `subagent` → child Pi process → Astra (`medium`), unsandboxed |
 
-Both clients use the same `ping-expert` MCP server program for reviews. **Claude Fable
-is the only expert by default.** Because experts in the calling model's family are
-skipped automatically, a Claude Fable main session needs another expert in the panel
-(or an explicit request for Fable). You can
-[add Gemini Carbon and read-only Astra](#review-with-three-experts) without changing
-who writes the code.
+Both clients use the same `ping-expert` MCP server program for reviews. **By default,
+every review queries three read-only experts in parallel: Claude Fable 5.2 (`xhigh`),
+Gemini 4 Carbon (High), and GPT-6.3-Astra (`max`).** Experts in the calling model's
+family are skipped automatically. For delegated coding, the sole shipped/default coding
+subagent in both `agy` and Pi is **GPT-6.3-Astra (`medium`)**; Claude Fable is a read-only
+expert, not a shipped coding subagent. You can
+[narrow or customize the panel](#default-three-expert-panel) per repository or globally.
 
 [Usage examples](#use-it) · [Manual CLI install](#manual-cli-install) · [Other MCP clients](#connect-your-worker-agent) · [Configuration](#configuration)
 
 ## Install
 
-Both setups use Python 3.9+ and a signed-in Claude Code CLI (`claude`) for the default
-expert. Install and sign in to any other [expert CLIs](#requirements) you plan to use.
+Both setups use Python 3.9+ and the signed-in CLIs for the [three default experts](#requirements)
+(`claude`, `agy`, and `codex`). If you only have some of them installed, setup still
+completes and tells you how to sign in to the rest or narrow the panel.
 
 ### Quick setup with Antigravity
 
@@ -37,10 +39,10 @@ and follow the steps it prints, in order. When you are done, tell me what you in
 and which files you changed.
 ```
 
-[SETUP.md](SETUP.md) installs the CLI, registers the MCP server, allows the tools and
-adds [rules](GEMINI.sample.md) to `~/.gemini/GEMINI.md`. If it finds `codex` on your
-`PATH`, it enables `run_subagent` unless your existing registration turns it off.
-Sign in to Codex to delegate work; you don't need it for Claude reviews.
+[SETUP.md](SETUP.md) installs the CLI, registers the MCP server with the default
+three-expert panel, allows the tools and adds [rules](GEMINI.sample.md) to
+`~/.gemini/GEMINI.md`. If it finds `codex` on your `PATH`, it enables `run_subagent`
+(GPT-6.3-Astra `medium`) unless your existing registration turns it off.
 **Start a new `agy` session.**
 
 ### Quick setup with Pi
@@ -55,8 +57,8 @@ The package bundles `ping_expert.py` and registers the MCP tools and prompt rule
 You don't need a separate `ping-expert` CLI or an `mcp.json` edit. The package alone
 does **not** install Pi-local coding subagents.
 
-**For reviews and Pi-local subagents**, paste this into `pi` instead. It also works if
-you already installed the package:
+**For reviews and Pi-local Astra coding subagent**, paste this into `pi` instead. It also
+works if you already installed the package:
 
 ```text
 Set up ping-expert and the full Pi companion stack on this machine. Run
@@ -65,14 +67,16 @@ and follow Parts A, B and C in order. Tell me what you installed, which files yo
 changed, and any `pi auth login` commands I still need to run.
 ```
 
-[Part B of SETUP_PI.md](SETUP_PI.md#part-b--optional-companion-stack) adds `codex` (Astra)
-and `fable` subagents, plus `mythos` if you ask for Claude Mythos in that prompt. It
-installs third-party Claude OAuth and loads Ponytail only for Astra subagents. For
-Astra, sign in through Pi with `pi auth login openai-codex` if needed.
+[Part B of SETUP_PI.md](SETUP_PI.md#part-b--optional-companion-stack) adds the sole
+Pi-local coding subagent, **`codex` (GPT-6.3-Astra `medium`)**, with Ponytail loaded only
+for Astra subagents. It also installs third-party Claude OAuth for using Claude in your
+**main Pi session** (plus opt-in `claude-mythos-5-2` `models.json` registration if you
+ask for Claude Mythos in that prompt — never as a coding subagent). For the Astra
+subagent, sign in through Pi with `pi auth login openai-codex` if needed.
 
-These subagents have **unsandboxed file and shell access**. Keep `PING_EXPERT_SUBAGENTS=off`
-(the Pi default). This turns off the server's built-in Codex subagents, not Pi's local
-`subagent` tool.
+This local `codex` subagent has **unsandboxed file and shell access**. Keep
+`PING_EXPERT_SUBAGENTS=off` (the Pi default). This turns off the server's built-in Codex
+CLI subagents, not Pi's local `subagent` tool.
 
 For either option, finish any requested sign-ins and **start a new `pi` session**.
 
@@ -81,6 +85,15 @@ For either option, finish any requested sign-ins and **start a new `pi` session*
 If you use both clients, update both installs. They share [repository advisor settings](#choose-the-advisors)
 but run separate copies of the server. Updates keep your advisor sessions and logs.
 Coming from `ping-claude` 0.5.0 or earlier? [Migrate first](#migrating-from-ping-claude-050-or-earlier).
+
+> [!NOTE]
+> **Upgrading from an earlier `ping-expert` install with no panel configured?** The
+> built-in default panel is now all three experts (`claude:claude-fable-5-2:xhigh`,
+> `agy:gemini-4-carbon-high`, `codex:gpt-6.3-astra:max`), which sends your uncommitted diff
+> to all three CLIs and uses each account's quota (including Codex fast mode; set
+> `PING_EXPERT_CODEX_FAST=off` to disable fast mode). To keep Claude Fable only, set
+> `PING_EXPERT_ADVISORS=claude:claude-fable-5-2:xhigh` or run
+> `ping-expert set-advisors claude:claude-fable-5-2:xhigh`.
 
 ### agy: CLI and rules
 
@@ -115,9 +128,11 @@ To update **all installed packages**, including the companion npm packages, use
 Check `pi list` for the installed source; a pinned tag or commit stays pinned.
 
 **Start a new `pi` session.** If you installed Part B, package updates don't rewrite your
-local `extensions/subagent/`, `agents/*.md` or `models.json`. If Pi reports outdated
-managed files, run the exact `sync-pi-setup.mjs --upgrade-only --apply` command it prints,
-then restart Pi. The sync skips customizations. See [SETUP_PI.md](SETUP_PI.md) for details.
+local `extensions/subagent/`, `agents/*.md` or `models.json`. If Pi reports outdated or
+retired managed files (including earlier unmodified `agents/fable.md` or
+`agents/mythos.md`), run the exact `sync-pi-setup.mjs --upgrade-only --apply` command it
+prints, then restart Pi. The sync backs up retired official files before removing them
+and skips customizations. See [SETUP_PI.md](SETUP_PI.md) for details.
 
 ## Use it
 
@@ -144,35 +159,43 @@ in Pi). The server attaches the checkout's Git status and diff. If the call retu
 ticket, the main session collects the answers with `expert_reply`. On longer tasks,
 the main agent can also [ping at checkpoints](#pings-without-asking).
 
-### Review with three experts
+<a id="review-with-three-experts"></a>
+### Default three-expert panel
 
-In either client, `ping-expert` launches the selected experts in parallel as separate,
-read-only CLI processes. Each uses its own CLI login and quota, not Pi's model providers.
+Unless explicitly overridden, `ping-expert` launches all three experts in parallel as
+separate, read-only CLI processes. Each uses its own CLI login and quota, not Pi's model
+providers.
 
-| Expert | Launched by `ping-expert` |
+| Default expert | Launched by `ping-expert` |
 |---|---|
-| Claude Fable (`xhigh`, default) | Claude Code: `claude -p` |
-| Gemini Carbon (High) | Antigravity: `agy --print` |
+| Claude Fable 5.2 (`xhigh`) | Claude Code: `claude -p` |
+| Gemini 4 Carbon (High) | Antigravity: `agy --print` |
 | GPT-6.3-Astra (`max`) | Codex: `codex exec -s read-only` |
 
-To use this panel, run **one** command from the target repository. With the CLI:
+The server automatically skips experts in the **calling model's** family. Pi fills
+`caller_model` from the main session; the `agy` rules ask the agent to pass it when known.
+With the default panel, a Claude Fable main session asks Carbon and Astra; a Gemini Carbon
+main session asks Fable and Astra; an Astra 6.3 main session asks Fable and Carbon.
+Delegating coding to the Astra subagent alone does **not** skip the Astra expert.
+
+To **customize or narrow** the panel for one repository (for example, to use Claude Fable
+only on a machine without `agy` or `codex`), run **one** command from that repository.
+With the CLI:
 
 ```bash
-ping-expert set-advisors claude:claude-fable-5-2:xhigh,agy:gemini-4-carbon-high,codex:gpt-6.3-astra:max
+ping-expert set-advisors claude:claude-fable-5-2:xhigh
 ```
 
 With only the Pi package installed:
 
 ```bash
 python3 "${PI_CODING_AGENT_DIR:-$HOME/.pi/agent}/git/github.com/zihaofeng2001/ping-expert/ping_expert.py" \
-  set-advisors claude:claude-fable-5-2:xhigh,agy:gemini-4-carbon-high,codex:gpt-6.3-astra:max
+  set-advisors claude:claude-fable-5-2:xhigh
 ```
 
 The [repository setting](#choose-the-advisors) takes effect on the next ping in both
-clients. The server normally skips experts in the **calling model's** family. Pi fills
-`caller_model` from the main session; the `agy` rules ask the agent to pass it when known.
-With this panel, an Astra 6.3 main session asks Fable and Carbon. Delegating to an Astra
-subagent alone does **not** skip the Astra expert.
+clients (`set-advisors --clear` removes the repository path override so it falls back to
+your scope/global default or the built-in three-expert panel).
 
 ## What you get
 
@@ -201,14 +224,14 @@ sections below, "worker" refers to your main agent session calling `ping-expert`
 ## Requirements
 
 - Python 3.9 or newer. Only the standard library is used.
-- For the default advisor and both setup guides: the [Claude Code](https://code.claude.com/docs)
-  CLI, installed and signed in on the same machine (`claude` on your `PATH`). It must
-  know the `--restricted` flag; 2.1.332 is the version tested.
-- For built-in Codex subagents or read-only Codex advisors: the [Codex](https://github.com/openai/codex)
-  CLI, installed and signed in (`codex` on your `PATH`). 0.172.0 was tested for subagents
-  and 0.177.1 for read-only Codex advisors.
-- For Antigravity peers (`agy:`): the Antigravity CLI, installed and signed in
-  (`agy` on your `PATH`). 1.5.22 is the version tested.
+- For the default three-expert panel (install and sign in to all three, or narrow the panel
+  to the CLIs you have):
+  - [Claude Code](https://code.claude.com/docs) CLI (`claude` on your `PATH`; must know
+    `--restricted`; 2.1.332 tested) for `claude:` experts.
+  - Antigravity CLI (`agy` on your `PATH`; 1.5.22 tested) for `agy:` experts.
+  - [Codex](https://github.com/openai/codex) CLI (`codex` on your `PATH`; 0.177.1 tested
+    for read-only Codex experts, 0.172.0 for built-in `run_subagent`) for `codex:` experts
+    and built-in coding subagents.
 - For the Pi package extension only: Pi with built-in MCP support (`pi` on your `PATH`;
   1.9.0 is the version tested) and `python3` on your `PATH`.
 - macOS or Linux. Windows is untested; it has no `flock`, so only pings from the same
@@ -507,9 +530,11 @@ order** on every ping:
   `medium`, `high`, `xhigh` (default), or `max` (for example `codex:gpt-6.3-astra:max`).
   Stateless, read-only sandbox.
 
-See [Review with three experts](#review-with-three-experts) for a per-repository example.
-For a global default, set `PING_EXPERT_ADVISORS` instead. It takes precedence over legacy
-`PING_EXPERT_MODEL` / `PING_EXPERT_EFFORT` + `PING_EXPERT_SECOND`.
+All three peers (`claude:claude-fable-5-2:xhigh`, `agy:gemini-4-carbon-high`,
+`codex:gpt-6.3-astra:max`) are enabled by default. See
+[Default three-expert panel](#default-three-expert-panel) to customize per repository.
+For a different global default, set `PING_EXPERT_ADVISORS` instead. It takes precedence
+over legacy `PING_EXPERT_MODEL` / `PING_EXPERT_EFFORT` + `PING_EXPERT_SECOND`.
 
 Every ping, from `ask_expert` or from `ping-expert ask`, then does this:
 
@@ -689,9 +714,10 @@ entire client default panel and keep automatic `caller_model` skipping. If neith
 matches, the server uses environment `PING_EXPERT_ADVISORS`, then the shared user file's
 top-level `PING_EXPERT_ADVISORS`, then legacy variables (`PING_EXPERT_MODEL` /
 `PING_EXPERT_EFFORT` / `PING_EXPERT_SECOND`, merged per key with environment over file),
-then `claude:claude-fable-5-2:xhigh`. An unreadable or malformed user file, a
-failed git repository check inside a repository, or an invalid matched panel fails closed
-and stops the ping (even when `advisors` is passed).
+then the built-in three-expert default (`claude:claude-fable-5-2:xhigh`,
+`agy:gemini-4-carbon-high`, `codex:gpt-6.3-astra:max`). An unreadable or malformed user
+file, a failed git repository check inside a repository, or an invalid matched panel fails
+closed and stops the ping (even when `advisors` is passed).
 
 For a one-off selection, pass `advisors` to `ask_expert` (or `--advisors` to
 `ping-expert ask`): short names like `opus`, `fable:max`, or `claude:opus` resolve against
@@ -748,7 +774,7 @@ Pi **without Part B**, setting `PING_EXPERT_SUBAGENTS` to `on` or `true` in
 
 | | Expert review | Built-in coding subagents |
 |---|---|---|
-| Default model | Claude Fable 5.2 (`xhigh`) | GPT-6.3-Astra (`medium`) |
+| Default model(s) | Claude Fable 5.2 (`xhigh`), Gemini 4 Carbon (High), GPT-6.3-Astra (`max`) | GPT-6.3-Astra (`medium`) |
 | Run by | Claude Code, Antigravity or Codex CLI | Codex CLI |
 | Can write | No | Yes, in the worker's checkout |
 | How many | All active peers in parallel; concurrent pings to the same Claude model take turns (or branch) | As many as the worker starts; they run side by side |
@@ -821,11 +847,11 @@ server defaults with environment variables. Pi also accepts them in
 | Variable | Default | Meaning |
 |---|---|---|
 | `PING_EXPERT_CONFIG` | `$PI_CODING_AGENT_DIR/ping-expert.json` or `~/.pi/agent/ping-expert.json` | Absolute user file path for the shared `repos` map and default advisor settings (and Pi's other `PING_EXPERT_*` settings). A leading `~/` expands to your home directory. |
-| `PING_EXPERT_ADVISORS` | `claude:claude-fable-5-2:xhigh` | Fallback [peer advisor panel](#parallel-peer-advisor-panel) for unmapped repositories. Accepts comma-separated specs or a JSON array in Pi's `ping-expert.json`. |
+| `PING_EXPERT_ADVISORS` | `claude:claude-fable-5-2:xhigh,agy:gemini-4-carbon-high,codex:gpt-6.3-astra:max` | Fallback [peer advisor panel](#parallel-peer-advisor-panel) for unmapped repositories. Accepts comma-separated specs or a JSON array in Pi's `ping-expert.json`. |
 | `PING_EXPERT_CODEX_FAST` | `on` | Codex's fast mode (`service_tier="fast"`) for read-only Codex advisors: faster answers, more Codex usage on every ping. `off` disables it. |
 | `PING_EXPERT_ADVISOR_TIMEOUT` | `0` (inherit `PING_EXPERT_TIMEOUT`) | Optional symmetric per-advisor deadline in seconds applied equally to every peer advisor (Claude, Antigravity, Codex), keeping `PING_EXPERT_TIMEOUT` long for subagents. `0` inherits `PING_EXPERT_TIMEOUT`. |
 | `PING_EXPERT_TOOLS` | `Read,Grep,Glob` | Claude advisor tools. Only `Read`, `Grep`, `Glob`, `WebSearch` and `WebFetch` are accepted. The two web tools cannot change files, but a prompt injection in your code could use them to send code out in a URL. |
-| `PING_EXPERT_MODEL` / `PING_EXPERT_EFFORT` / `PING_EXPERT_SECOND` | legacy fallback | Used only when `PING_EXPERT_ADVISORS` is unset to compose a peer panel (for backwards compatibility with `0.7.0` configs). |
+| `PING_EXPERT_MODEL` / `PING_EXPERT_EFFORT` / `PING_EXPERT_SECOND` | legacy fallback | Used only when `PING_EXPERT_ADVISORS` is unset; setting any of them switches unmapped repositories from the three-expert default to legacy `claude:<model>:<effort>` (+ optional `PING_EXPERT_SECOND`) mode for backwards compatibility with `0.7.0` configs. |
 | `PING_EXPERT_AGY_BIN` | `agy` | Path of the Antigravity CLI, for `agy:` advisors. |
 | `PING_EXPERT_PROACTIVE` | `on` | `on` tells the worker to ping on its own at the checkpoints. `off` leaves pings to your request. |
 | `PING_EXPERT_WAIT` | `50` (`150` in Pi) | Seconds a tool call blocks before it returns a ticket. Raise it if your client allows long tool calls, and keep it below the client's own limit. |

@@ -7,13 +7,16 @@
  * - Step 7: stages and patches Pi's bundled examples/extensions/subagent/ into
  *   $AGENT_DIR/extensions/subagent/, skipping symlinks, unmanaged extensions,
  *   invalid markers, and locally hand-edited managed copies.
- * - Step 8: installs missing official agent templates (codex.md, fable.md, and
- *   opt-in mythos.md) and upgrades unmodified stale official templates in place,
- *   never overwriting user-customized or symlinked agent files.
+ * - Step 8: installs or upgrades the sole official coding subagent template
+ *   (codex.md for GPT-6.3-Astra medium) and safely backs up and removes unmodified
+ *   retired official templates (fable.md, mythos.md), never overwriting or deleting
+ *   user-customized or symlinked agent files.
  * - Step 9: inspects existing $AGENT_DIR/models.json entries first (upgrading
  *   unmodified stale official entries in place, preserving customized entries
  *   and skipping symlinked models.json), and installs missing entries unless
  *   skipped because Pi already provides them or --upgrade-only is set.
+ *   (--include-mythos registers anthropic/claude-mythos-5-2 in models.json for
+ *   main Pi sessions only; it never installs a coding subagent.)
  *
  * Usage:
  *   node docs/pi-setup/sync-pi-setup.mjs \
@@ -488,9 +491,10 @@ function syncSubagentStep(opts, drift, docsPiSetupDir, ensureBackupDir, nextStat
 
 function syncAgentsStep(opts, drift, docsPiSetupDir, ensureBackupDir, nextState, warnings, errors) {
 	if (opts.skipAgents) {
-		return { action: "skipped-by-flag", items: {} };
+		return { action: "skipped-by-flag", items: {}, retired: {} };
 	}
 	const items = {};
+	const retired = {};
 	for (const [file, info] of Object.entries(COMPANION_MANIFEST.agents)) {
 		const inspected = drift.agents[file];
 		const templatePath = path.join(docsPiSetupDir, "agents", file);
@@ -587,7 +591,148 @@ function syncAgentsStep(opts, drift, docsPiSetupDir, ensureBackupDir, nextState,
 			items[file] = { action: "error-unreadable", error: msg };
 		}
 	}
-	return { items };
+
+	for (const [file, info] of Object.entries(COMPANION_MANIFEST.retiredAgents)) {
+		const inspected = drift.retiredAgents[file];
+		if (!inspected || !inspected.exists) {
+			if (opts.apply) {
+				delete nextState.agent_templates[file];
+			}
+			retired[file] = { action: "absent", applied: false };
+			continue;
+		}
+		if (inspected.status === "symlink") {
+			warnings.push(
+				inspected.brokenSymlink
+					? `agents/${file} is a broken symlink (retired coding subagent); left untouched. Remove manually if unwanted.`
+					: inspected.parentSymlink
+						? `agents/ is a symlink; left retired agents/${file} untouched. Remove manually if unwanted.`
+						: `agents/${file} is a symlink (retired coding subagent); left untouched. Remove manually if unwanted.`,
+			);
+			retired[file] = {
+				action: "skip-symlink",
+				applied: false,
+				brokenSymlink: inspected.brokenSymlink,
+				parentSymlink: inspected.parentSymlink,
+			};
+			continue;
+		}
+		if (inspected.status === "customized") {
+			if (opts.apply) {
+				delete nextState.agent_templates[file];
+			}
+			warnings.push(
+				`agents/${file} is customized (retired official coding subagent); left untouched. Remove manually if you only want Astra (codex).`,
+			);
+			retired[file] = { action: "skip-customized", applied: false, reason: info.reason };
+			continue;
+		}
+		if (inspected.status === "retired-official") {
+			if (!opts.apply) {
+				retired[file] = { action: "remove-retired", applied: false, reason: info.reason };
+				continue;
+			}
+			const officialSet = new Set(info.sha256s);
+			let stagedPath = null;
+			try {
+				const agentsDir = path.dirname(inspected.path);
+				const parentStat = fs.lstatSync(agentsDir);
+				if (parentStat.isSymbolicLink() || !parentStat.isDirectory()) {
+					warnings.push(`agents/ is not a regular directory; left retired agents/${file} untouched.`);
+					retired[file] = { action: "skip-symlink", applied: false, parentSymlink: parentStat.isSymbolicLink() };
+					continue;
+				}
+				const targetStat = fs.lstatSync(inspected.path);
+				if (targetStat.isSymbolicLink() || !targetStat.isFile()) {
+					warnings.push(`agents/${file} is no longer a regular file; left untouched.`);
+					retired[file] = { action: "skip-symlink", applied: false, isSymlink: targetStat.isSymbolicLink() };
+					continue;
+				}
+				const preSha = sha256Text(fs.readFileSync(inspected.path, "utf8"));
+				if (!officialSet.has(preSha)) {
+					warnings.push(`agents/${file} changed before removal and no longer matches an official retired template; left untouched.`);
+					retired[file] = { action: "skip-customized", applied: false, reason: info.reason };
+					continue;
+				}
+				// Atomically stage on the same filesystem BEFORE copying to backup so a concurrent
+				// replacement at agents/<file> can never be unlinked after verification.
+				const candidateStage = path.join(
+					agentsDir,
+					`.tmp-ping-expert-retire-${process.pid}-${crypto.randomBytes(6).toString("hex")}.part`,
+				);
+				fs.renameSync(inspected.path, candidateStage);
+				stagedPath = candidateStage;
+
+				const stagedStat = fs.lstatSync(stagedPath);
+				if (stagedStat.isSymbolicLink() || !stagedStat.isFile()) {
+					if (!fs.existsSync(inspected.path)) {
+						fs.renameSync(stagedPath, inspected.path);
+						stagedPath = null;
+					}
+					warnings.push(`agents/${file} is no longer a regular file; left untouched.`);
+					retired[file] = { action: "skip-symlink", applied: false, isSymlink: stagedStat.isSymbolicLink() };
+					continue;
+				}
+				const stagedRaw = fs.readFileSync(stagedPath, "utf8");
+				const stagedSha = sha256Text(stagedRaw);
+				if (!officialSet.has(stagedSha)) {
+					if (!fs.existsSync(inspected.path)) {
+						fs.renameSync(stagedPath, inspected.path);
+						stagedPath = null;
+						warnings.push(`agents/${file} changed before removal and no longer matches an official retired template; restored untouched.`);
+					} else {
+						const backupDir = ensureBackupDir();
+						const preservedPath = path.join(backupDir, "agents", `${file}.concurrent-edit`);
+						fs.mkdirSync(path.dirname(preservedPath), { recursive: true });
+						fs.writeFileSync(preservedPath, stagedRaw, {
+							encoding: "utf8",
+							mode: stagedStat.mode & 0o777,
+							flag: "wx",
+						});
+						fs.unlinkSync(stagedPath);
+						stagedPath = null;
+						warnings.push(`agents/${file} changed concurrently during removal; preserved prior edit at ${preservedPath}.`);
+					}
+					retired[file] = { action: "skip-customized", applied: false, reason: info.reason };
+					continue;
+				}
+
+				const backupDir = ensureBackupDir();
+				const backupPath = path.join(backupDir, "agents", file);
+				fs.mkdirSync(path.dirname(backupPath), { recursive: true });
+				fs.writeFileSync(backupPath, stagedRaw, {
+					encoding: "utf8",
+					mode: stagedStat.mode & 0o777,
+					flag: "wx",
+				});
+				const verifiedBackupSha = sha256FileNormalized(backupPath);
+				if (verifiedBackupSha !== stagedSha) {
+					throw new Error(`Backup verification failed for retired agents/${file}`);
+				}
+				fs.unlinkSync(stagedPath);
+				stagedPath = null;
+				delete nextState.agent_templates[file];
+				retired[file] = { action: "remove-retired", applied: true, backupPath, reason: info.reason };
+			} catch (error) {
+				if (stagedPath && fs.existsSync(stagedPath) && !fs.existsSync(inspected.path)) {
+					try {
+						fs.renameSync(stagedPath, inspected.path);
+					} catch {
+						// Best-effort restore.
+					}
+				}
+				const msg = `Failed to back up and remove retired agents/${file}: ${error instanceof Error ? error.message : String(error)}`;
+				errors.push(msg);
+				retired[file] = { action: "error-remove-retired", applied: false, error: msg };
+			}
+			continue;
+		}
+		const msg = `Could not inspect retired agents/${file}: ${inspected.error || "unreadable"}`;
+		errors.push(msg);
+		retired[file] = { action: "error-unreadable", applied: false, error: msg };
+	}
+
+	return { items, retired };
 }
 
 function syncModelsStep(opts, drift, docsPiSetupDir, ensureBackupDir, nextState, warnings, errors) {

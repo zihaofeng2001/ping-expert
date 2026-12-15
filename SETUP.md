@@ -15,12 +15,24 @@ user refuses it, stop there and report the step and the error; do not try anothe
 
 ## 1. Check what is installed
 
-Run `claude --version`, `codex --version` and `uv --version`.
+Run `claude --version`, `codex --version`, `uv --version`, and verify `gemini-4-carbon-high`
+appears in `agy models` using a short timeout (for example, 10 seconds via `python3`
+`subprocess.run(..., timeout=10)` so an unauthenticated `agy` cannot hang).
 
-- No `claude`: stop. Tell the user to install Claude Code and sign in, then to run this
-  setup again.
-- No `codex`: go on with subagents off. Steps 3, 4 and 5 say what that changes.
-- No `uv`: use the second command in step 2.
+`ping-expert` defaults to three peer experts in parallel: `claude:claude-fable-5-2:xhigh`,
+`agy:gemini-4-carbon-high`, and `codex:gpt-6.3-astra:max`.
+
+- **Both `claude` and `codex` are missing** (unless the user explicitly requested an
+  `agy`-only panel): stop. Inside `agy`, same-family skipping can skip `agy` peers, so at
+  least one of `claude` (Claude Code) or `codex` (Codex CLI) should be installed and signed
+  in before continuing.
+- **One of `claude` or `codex` is missing, or `gemini-4-carbon-high` is unavailable**: go
+  on and report the missing CLI/model in step 6 (0.177.1+ was tested for read-only Codex
+  advisors and 0.172.0+ for built-in subagents). Do **not** freeze a narrowed
+  `PING_EXPERT_ADVISORS` unless the user explicitly asked for fewer experts.
+- **No `codex`**: go on with built-in coding subagents (`run_subagent`, GPT-6.3-Astra
+  `medium`) off. Steps 3, 4 and 5 say what that changes.
+- **No `uv`**: use the second command in step 2.
 
 ## 2. Install the command
 
@@ -49,9 +61,10 @@ First run `agy mcp list`. If `ping-expert` or an older `ping-claude` server is l
 read its environment variables in `~/.gemini/config/mcp_config.json` (preferring
 `ping-expert` if both are present) so you can carry over any custom settings (such as
 `ADVISORS`, `SECOND`, `MODEL`, `EFFORT`, `WAIT`, `HOME`, `NOTIFY`). Map any `PING_CLAUDE_*` names to
-`PING_EXPERT_*` (with `PING_CLAUDE_BIN` becoming `PING_EXPERT_CLAUDE_BIN`). If you cannot
-read that file or find the entry's variables, go on with the defaults below and say so in
-step 6.
+`PING_EXPERT_*` (with `PING_CLAUDE_BIN` becoming `PING_EXPERT_CLAUDE_BIN`). If an existing
+`ping-expert` or `ping-claude` entry is listed in `agy mcp list` but you cannot read its
+environment variables from `mcp_config.json`, stop before modifying that registration and
+report it in step 6 rather than silently overwriting it with the three-expert default.
 
 With `codex` installed:
 
@@ -70,17 +83,23 @@ Verify the selected panel and source with `ping-expert status --workdir <checkou
 This [repository setting](README.md#choose-the-advisors) applies across clients. Keep
 the existing default for other repositories.
 
-Only if the user asked for a global multi-advisor panel (or carried `ADVISORS` / `SECOND` over
-from an existing registration), add `--env PING_EXPERT_ADVISORS=<specs>` with a
-comma-separated list of equal peer specs (`claude:<model>[:<effort>]`, `agy:<model>`,
-`codex:<model>[:<effort>]`, for example
-`claude:claude-fable-5-2:xhigh,agy:gemini-4-carbon-high,codex:gpt-6.3-astra:max`).
-When migrating a legacy `PING_EXPERT_SECOND` value (such as bare `gemini-4-carbon-high`),
-prefix bare Antigravity names with `agy:` and include the Claude peer
+By default, leave `PING_EXPERT_ADVISORS` unset so the server's built-in three-expert panel
+(`claude:claude-fable-5-2:xhigh,agy:gemini-4-carbon-high,codex:gpt-6.3-astra:max`) applies
+automatically. Do **not** persist a reduced subset just because a CLI was missing in step 1
+— otherwise installing that CLI later would not restore all three experts.
+
+Only if the user explicitly asked for a different global panel (or carried `ADVISORS` /
+`SECOND` over from an existing registration), add `--env PING_EXPERT_ADVISORS=<specs>` with
+a comma-separated list of equal peer specs (`claude:<model>[:<effort>]`, `agy:<model>`,
+`codex:<model>[:<effort>]`). When migrating a legacy `PING_EXPERT_SECOND` value: if it is
+`off` / `0` / `false` / `no`, migrate to `claude:<model>:<effort>` alone; otherwise prefix
+bare Antigravity names with `agy:` and include the Claude peer
 (`claude:<model>:<effort>,agy:<second>`), because `PING_EXPERT_ADVISORS` requires explicit
-backend prefixes. Otherwise leave it out to default to `claude:claude-fable-5-2:xhigh`:
-each configured peer advisor runs in parallel and uses its corresponding account quota on
-every ping.
+backend prefixes. Do not re-add migrated `SECOND`/`MODEL`/`EFFORT` env flags alongside
+`PING_EXPERT_ADVISORS`. Note that each configured peer advisor runs in parallel and uses
+its corresponding account quota on every ping; if a carried-over legacy variable
+(`PING_EXPERT_MODEL`, `PING_EXPERT_EFFORT`, or `PING_EXPERT_SECOND`) pins the panel, mention
+it in step 6.
 
 Only if `agy mcp list` showed `ping-claude`, remove the old registration now that
 `ping-expert` is added:
@@ -143,7 +162,13 @@ Run `agy mcp list` and `<absolute path> status`. Also check `command -v ping-cla
 without uninstalling it (other clients may still use it). Then tell the user:
 
 - what you installed and where,
-- whether subagents are on, and why not if they are off,
+- the active advisor panel and which of the three default expert CLIs (`claude`, `agy` with
+  `gemini-4-carbon-high`, `codex`) are ready or missing (and if any is missing or signed
+  out, that they can install/sign in to it or narrow the panel with
+  `ping-expert set-advisors` / `PING_EXPERT_ADVISORS`, plus any carried-over legacy
+  variable that pins the panel),
+- whether built-in coding subagents (`run_subagent`, GPT-6.3-Astra `medium`) are on, and
+  why not if they are off,
 - which files you changed,
 - if `PING_CLAUDE_NOTIFY` was carried over as `PING_EXPERT_NOTIFY`, to update that notify
   script or command to read `PING_EXPERT_EVENT` and `PING_EXPERT_MESSAGE`,

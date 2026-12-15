@@ -129,7 +129,7 @@ class PingExpertTest(unittest.TestCase):
         self.assertEqual(self.calls(), [])
 
     def test_answer_carries_the_contract_and_the_advisor_is_read_only(self):
-        text, failed = self.client().tool(
+        text, failed = self.client(PING_EXPERT_ADVISORS="claude:claude-fable-5-2:xhigh").tool(
             "ask_expert", question="Is the retry loop safe?", context="I think yes", paths=["a.py"])
         self.assertFalse(failed)
         self.assertIn("FAKE ANSWER to: Is the retry loop safe?", text)
@@ -148,6 +148,25 @@ class PingExpertTest(unittest.TestCase):
         self.assertNotEqual(os.path.realpath(call["cwd"]), self.workdir)
         self.assertIn("I think yes", call["prompt"])
         self.assertIn("- %s" % os.path.join(self.workdir, "a.py"), call["prompt"])  # not Claude's cwd
+
+    def test_default_panel_queries_three_experts_in_parallel(self):
+        client = self.client()
+        for told in (client.request("initialize")["result"]["instructions"],
+                     client.request("tools/list")["result"]["tools"][0]["description"]):
+            self.assertIn("Configured peer advisors (3", told)
+            self.assertIn("claude-fable-5-2 (xhigh)", told)
+            self.assertIn("gemini-4-carbon-high", told)
+            self.assertIn("gpt-6.3-astra (max)", told)
+        text, failed = client.tool("ask_expert", question="Is the default panel three peers?")
+        self.assertFalse(failed, text)
+        self.assertIn('<expert_opinion model="claude-fable-5-2" effort="xhigh">', text)
+        self.assertIn('<expert_opinion model="gemini-4-carbon-high">', text)
+        self.assertIn('<expert_opinion model="gpt-6.3-astra" effort="max">', text)
+        self.assertIn("may overrule any of them", text)
+        self.assertIn(
+            "advisors:   claude:claude-fable-5-2:xhigh, agy:gemini-4-carbon-high, codex:gpt-6.3-astra:max",
+            self.cli("status").stdout,
+        )
 
     def test_every_ping_resumes_the_same_session(self):
         self.client().tool("ask_expert", question="first")
@@ -230,25 +249,30 @@ class PingExpertTest(unittest.TestCase):
 
     def test_claude_that_never_answers_is_stopped_at_the_timeout(self):
         pid_file = os.path.join(self.tmp, "pid")
-        text, failed = self.client(FAKE_SLEEP="30", FAKE_PID=pid_file, PING_EXPERT_TIMEOUT="1").tool(
-            "ask_expert", question="hello?")
+        text, failed = self.client(
+            PING_EXPERT_ADVISORS="claude:claude-fable-5-2:xhigh",
+            FAKE_SLEEP="30", FAKE_PID=pid_file, PING_EXPERT_TIMEOUT="1",
+        ).tool("ask_expert", question="hello?")
         self.assertTrue(failed)
         self.assertIn("PING_EXPERT_TIMEOUT", text)
         self.assertGone(pid_file)
 
     def test_lost_network_is_named_in_the_error_of_a_ping(self):
         gone = "API Error: Connection dropped (ECONNRESET). Check the proxy set in https_proxy, then try again."
-        text, failed = self.client(FAKE_ERROR=gone).tool("ask_expert", question="anyone there?")
+        single = "claude:claude-fable-5-2:xhigh"
+        text, failed = self.client(PING_EXPERT_ADVISORS=single, FAKE_ERROR=gone).tool(
+            "ask_expert", question="anyone there?")
         self.assertTrue(failed)
         self.assertIn("The advisor could not finish: " + gone, text)
         self.assertIn("This looks like a lost network connection. Tell the user so", text)
-        self.assertIn("lost network connection", self.cli("ask", "from the shell", FAKE_ERROR=gone).stderr)
+        self.assertIn("lost network connection",
+                      self.cli("ask", "from the shell", PING_EXPERT_ADVISORS=single, FAKE_ERROR=gone).stderr)
         text, failed = self.client().tool("ask_expert", question="q", model="unavailable-model")
         self.assertTrue(failed)
         self.assertNotIn("network", text)  # another kind of error is not blamed on the network
 
     def test_closed_session_lets_claude_finish(self):
-        client = self.client(FAKE_SLEEP="1.5")
+        client = self.client(PING_EXPERT_ADVISORS="claude:claude-fable-5-2:xhigh", FAKE_SLEEP="1.5")
         client.tool("ask_expert", question="still wanted", wait_seconds=0)
         client.close()  # the agent session ends; the server waits for Claude
         self.assertEqual(len(self.calls()), 1)
@@ -268,7 +292,7 @@ class PingExpertTest(unittest.TestCase):
 
     def test_terminated_server_takes_claude_with_it(self):
         pid_file = os.path.join(self.tmp, "pid")
-        client = self.client(FAKE_SLEEP="30", FAKE_PID=pid_file)
+        client = self.client(PING_EXPERT_ADVISORS="claude:claude-fable-5-2:xhigh", FAKE_SLEEP="30", FAKE_PID=pid_file)
         client.tool("ask_expert", question="long one", wait_seconds=0)
         self.wait_for_pid(pid_file)
         client.proc.send_signal(signal.SIGTERM)
@@ -279,10 +303,10 @@ class PingExpertTest(unittest.TestCase):
 
     def test_terminated_while_waiting_for_its_turn_exits_at_once(self):
         pid_file = os.path.join(self.tmp, "pid")
-        holder = self.client(FAKE_SLEEP="4", FAKE_PID=pid_file)
+        holder = self.client(PING_EXPERT_ADVISORS="claude:claude-fable-5-2:xhigh", FAKE_SLEEP="4", FAKE_PID=pid_file)
         holder.tool("ask_expert", question="holds the lock", wait_seconds=0)
         self.wait_for_pid(pid_file)
-        waiting = self.client()
+        waiting = self.client(PING_EXPERT_ADVISORS="claude:claude-fable-5-2:xhigh")
         waiting.tool("ask_expert", question="queued", wait_seconds=0)
         waiting.proc.send_signal(signal.SIGTERM)
         self.assertEqual(waiting.proc.wait(timeout=2), 128 + signal.SIGTERM)
@@ -290,9 +314,12 @@ class PingExpertTest(unittest.TestCase):
 
     def test_terminated_shell_ask_logs_the_interruption(self):
         pid_file = os.path.join(self.tmp, "pid")
-        proc = subprocess.Popen([sys.executable, SCRIPT, "ask", "from the shell"], cwd=self.workdir,
-                                env=dict(self.env, FAKE_SLEEP="30", FAKE_PID=pid_file),
-                                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        proc = subprocess.Popen(
+            [sys.executable, SCRIPT, "ask", "from the shell"], cwd=self.workdir,
+            env=dict(self.env, PING_EXPERT_ADVISORS="claude:claude-fable-5-2:xhigh",
+                     FAKE_SLEEP="30", FAKE_PID=pid_file),
+            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        )
         self.wait_for_pid(pid_file)
         proc.send_signal(signal.SIGTERM)
         self.assertEqual(proc.wait(timeout=10), 128 + signal.SIGTERM)
@@ -649,13 +676,27 @@ class PingExpertTest(unittest.TestCase):
             return []
 
     def test_second_advisor_is_off_until_a_model_is_named(self):
-        client = self.client()
+        # Legacy PING_EXPERT_SECOND=off composes a single Claude panel (overriding the 3-expert default).
+        client = self.client(PING_EXPERT_SECOND="off")
         text, _ = client.tool("ask_expert", question="q")
         self.assertNotIn("second", text)
         self.assertNotIn("second advisor", client.request("initialize")["result"]["instructions"])
         self.assertEqual(self.second_calls(), [])
-        self.assertIn("advisors:   claude:claude-fable-5-2:xhigh", self.cli("status").stdout)
-        self.assertIn("advisors:   claude:claude-fable-5-2:xhigh, agy:gemini-4-carbon-high",
+        self.assertEqual(self.codex_advisor_calls(), [])
+        self.assertIn("advisors:   claude:claude-fable-5-2:xhigh\n",
+                      self.cli("status", PING_EXPERT_SECOND="off").stdout)
+        self.assertIn("source:     PING_EXPERT_SECOND (no match in ",
+                      self.cli("status", PING_EXPERT_SECOND="off").stdout)
+        # Legacy PING_EXPERT_EFFORT alone also stays in single-Claude legacy mode and names the env var.
+        effort_status = self.cli("status", PING_EXPERT_EFFORT="high").stdout
+        self.assertIn("advisors:   claude:claude-fable-5-2:high\n", effort_status)
+        self.assertIn("source:     PING_EXPERT_EFFORT (no match in ", effort_status)
+        # Without any panel or legacy variables, the server defaults to all three peers.
+        self.assertIn(
+            "advisors:   claude:claude-fable-5-2:xhigh, agy:gemini-4-carbon-high, codex:gpt-6.3-astra:max\n",
+            self.cli("status").stdout,
+        )
+        self.assertIn("advisors:   claude:claude-fable-5-2:xhigh, agy:gemini-4-carbon-high\n",
                       self.cli("status", PING_EXPERT_SECOND="gemini-4-carbon-high").stdout)
         run = self.cli("serve", PING_EXPERT_SECOND="--dangerously-skip-permissions")
         self.assertEqual(run.returncode, 1)
@@ -887,8 +928,8 @@ class PingExpertTest(unittest.TestCase):
 
         # If every configured advisor matches caller_model, fail fast without spawning any CLI
         before_calls = len(self.calls())
-        text, failed = self.client().tool("ask_expert", question="fable self ping?",
-                                          caller_model="anthropic/claude-fable-5-2")
+        text, failed = self.client(PING_EXPERT_ADVISORS="claude:claude-fable-5-2:xhigh").tool(
+            "ask_expert", question="fable self ping?", caller_model="anthropic/claude-fable-5-2")
         self.assertTrue(failed)
         self.assertIn("All configured advisors", text)
         self.assertIn('caller_model=""', text)
@@ -961,9 +1002,20 @@ class PingExpertTest(unittest.TestCase):
         self.assertIn("Edit", run.stderr)
 
     def test_missing_claude_cli_is_reported_to_the_agent(self):
-        text, failed = self.client(PING_EXPERT_CLAUDE_BIN=os.path.join(self.tmp, "nope")).tool(
-            "ask_expert", question="anyone?")
+        # When Claude is the sole configured advisor, missing binary fails the ping.
+        text, failed = self.client(
+            PING_EXPERT_ADVISORS="claude:claude-fable-5-2:xhigh",
+            PING_EXPERT_CLAUDE_BIN=os.path.join(self.tmp, "nope"),
+        ).tool("ask_expert", question="anyone?")
         self.assertTrue(failed)
+        self.assertIn("not found", text)
+
+        # Under the 3-expert default panel, a missing Claude CLI reports the failure while peers survive.
+        text, failed = self.client(PING_EXPERT_CLAUDE_BIN=os.path.join(self.tmp, "nope")).tool(
+            "ask_expert", question="surviving peers?")
+        self.assertFalse(failed, text)
+        self.assertIn("gemini-4-carbon-high", text)
+        self.assertIn("gpt-6.3-astra", text)
         self.assertIn("not found", text)
 
     def test_cli_ask_status_and_reset(self):
@@ -2524,6 +2576,22 @@ class PingExpertTest(unittest.TestCase):
         # Env PING_EXPERT_ADVISORS still beats file top-level default
         env_status = self.cli("status", PING_EXPERT_ADVISORS="claude:sonnet:low").stdout
         self.assertIn("advisors:   claude:sonnet:low", env_status)
+
+        # File-only legacy settings override the 3-expert default in status, initialize, tools/list, and ask_expert
+        with open(config, "w") as f:
+            json.dump({"PING_EXPERT_MODEL": "opus", "PING_EXPERT_SECOND": "off"}, f)
+        file_legacy_status = self.cli("status").stdout
+        self.assertIn("advisors:   claude:opus:xhigh\n", file_legacy_status)
+        self.assertIn("legacy defaults (no repo match)", file_legacy_status)
+        legacy_client = self.client()
+        for told in (legacy_client.request("initialize")["result"]["instructions"],
+                     legacy_client.request("tools/list")["result"]["tools"][0]["description"]):
+            self.assertIn("Configured advisor: opus (xhigh)", told)
+            self.assertNotIn("gemini-4-carbon-high", told)
+        text, failed = legacy_client.tool("ask_expert", question="file-legacy-only", workdir=self.workdir)
+        self.assertFalse(failed, text)
+        self.assertEqual(text.count("<expert_opinion"), 1)
+        self.assertIn("claude-opus-5-5", text)
 
         # A legacy env key (PING_EXPERT_EFFORT) must NOT hide file-level PING_EXPERT_ADVISORS
         with open(config, "w") as f:

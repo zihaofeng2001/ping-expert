@@ -40,23 +40,25 @@ export const COMPANION_MANIFEST = {
 			currentModel: "openai-codex/gpt-6.3-astra:medium",
 			historicalModels: ["openai-codex/gpt-6.2-astra"],
 		},
+	},
+	retiredAgents: {
 		"fable.md": {
 			name: "fable",
 			file: "fable.md",
-			required: true,
-			currentSha256: "ce932532de34826a05dff86522cd4a61337e923a83ef26fc766c2ace56320eff",
-			historySha256s: [],
-			currentModel: "anthropic/claude-fable-5-2:xhigh",
-			historicalModels: [],
+			sha256s: [
+				// 0.7.x-0.9.x template (commit 187235d): anthropic/claude-fable-5-2:xhigh
+				"ce932532de34826a05dff86522cd4a61337e923a83ef26fc766c2ace56320eff",
+			],
+			reason: "Claude Fable is a read-only expert advisor only; GPT-6.3-Astra (codex) is the sole coding subagent",
 		},
 		"mythos.md": {
 			name: "mythos",
 			file: "mythos.md",
-			required: false,
-			currentSha256: "265464ba481a181fd7b0e0b3b47ff05d9e2bbbb42bb0e3535290a41e8fd349ff",
-			historySha256s: [],
-			currentModel: "anthropic/claude-mythos-5-2:xhigh",
-			historicalModels: [],
+			sha256s: [
+				// 0.7.x-0.9.x opt-in template (commit 187235d): anthropic/claude-mythos-5-2:xhigh
+				"265464ba481a181fd7b0e0b3b47ff05d9e2bbbb42bb0e3535290a41e8fd349ff",
+			],
+			reason: "Claude Mythos is not shipped as a coding subagent; GPT-6.3-Astra (codex) is the sole coding subagent",
 		},
 	},
 	models: {
@@ -821,6 +823,148 @@ function inspectAgents(agentDir, setupState) {
 	return results;
 }
 
+function inspectRetiredAgents(agentDir) {
+	const results = {};
+	const agentsDir = path.join(agentDir, "agents");
+	let parentSymlink = false;
+	try {
+		parentSymlink = fs.lstatSync(agentsDir).isSymbolicLink();
+	} catch {
+		parentSymlink = false;
+	}
+
+	for (const [file, info] of Object.entries(COMPANION_MANIFEST.retiredAgents)) {
+		const targetPath = path.join(agentsDir, file);
+		// Only authoritative hashes shipped by ping-expert qualify for automated deletion.
+		const officialSet = new Set(info.sha256s);
+
+		let lstat;
+		try {
+			lstat = fs.lstatSync(targetPath);
+		} catch (error) {
+			if (error && error.code === "ENOENT") {
+				results[file] = {
+					name: info.name,
+					file,
+					path: targetPath,
+					exists: false,
+					isSymlink: false,
+					brokenSymlink: false,
+					parentSymlink,
+					status: "absent",
+					hasManagedMarker: false,
+					sha256: null,
+					reason: info.reason,
+					error: null,
+				};
+				continue;
+			}
+			results[file] = {
+				name: info.name,
+				file,
+				path: targetPath,
+				exists: true,
+				isSymlink: false,
+				brokenSymlink: false,
+				parentSymlink,
+				status: "unreadable",
+				hasManagedMarker: false,
+				sha256: null,
+				reason: info.reason,
+				error: error instanceof Error ? error.message : String(error),
+			};
+			continue;
+		}
+
+		const isSymlink = lstat.isSymbolicLink();
+		if (parentSymlink || isSymlink) {
+			let brokenSymlink = false;
+			if (isSymlink) {
+				try {
+					fs.statSync(targetPath);
+				} catch (error) {
+					brokenSymlink = Boolean(error && error.code === "ENOENT");
+				}
+			}
+			results[file] = {
+				name: info.name,
+				file,
+				path: targetPath,
+				exists: true,
+				isSymlink,
+				brokenSymlink,
+				parentSymlink,
+				status: "symlink",
+				hasManagedMarker: false,
+				sha256: null,
+				reason: info.reason,
+				error: brokenSymlink ? "broken symlink" : null,
+			};
+			continue;
+		}
+
+		if (!lstat.isFile()) {
+			results[file] = {
+				name: info.name,
+				file,
+				path: targetPath,
+				exists: true,
+				isSymlink: false,
+				brokenSymlink: false,
+				parentSymlink: false,
+				status: "customized",
+				hasManagedMarker: false,
+				sha256: null,
+				reason: info.reason,
+				error: "not a regular file",
+			};
+			continue;
+		}
+
+		let raw;
+		try {
+			raw = fs.readFileSync(targetPath, "utf8");
+		} catch (error) {
+			results[file] = {
+				name: info.name,
+				file,
+				path: targetPath,
+				exists: true,
+				isSymlink: false,
+				brokenSymlink: false,
+				parentSymlink: false,
+				status: "unreadable",
+				hasManagedMarker: false,
+				sha256: null,
+				reason: info.reason,
+				error: error instanceof Error ? error.message : String(error),
+			};
+			continue;
+		}
+
+		const sha256 = sha256Text(raw);
+		const hasManagedMarker = raw.includes(AGENT_MANAGED_MARKER);
+		const status = officialSet.has(sha256) ? "retired-official" : "customized";
+
+		results[file] = {
+			name: info.name,
+			file,
+			path: targetPath,
+			exists: true,
+			isSymlink: false,
+			brokenSymlink: false,
+			parentSymlink: false,
+			status,
+			hasManagedMarker,
+			sha256,
+			reason: info.reason,
+			error: null,
+		};
+	}
+
+	return results;
+}
+
 function inspectModels(agentDir, setupState) {
 	const modelsPath = path.join(agentDir, "models.json");
 	const recordedModels = isPlainObject(setupState?.model_entries) ? setupState.model_entries : {};
@@ -939,12 +1083,16 @@ export function inspectCompanionDrift(options) {
 
 	const subagent = inspectSubagentExtension(agentDir, liveSubagentRepo, piPkg);
 	const agents = inspectAgents(agentDir, stateInfo.state);
+	const retiredAgents = inspectRetiredAgents(agentDir);
 	const models = inspectModels(agentDir, stateInfo.state);
 
 	const hasManagedAgent = Object.values(agents).some(
 		(a) => a.exists && (a.hasManagedMarker || a.status === "up-to-date" || a.status === "stale-official"),
 	);
-	const detected = Boolean(stateInfo.exists || subagent.managed || hasManagedAgent);
+	const hasRetiredManagedAgent = Object.values(retiredAgents).some(
+		(a) => a.exists && (a.status === "retired-official" || a.hasManagedMarker),
+	);
+	const detected = Boolean(stateInfo.exists || subagent.managed || hasManagedAgent || hasRetiredManagedAgent);
 
 	// Suppress repeated nagging for an upstream/patch pair that already failed git apply --check.
 	const failedPatch = isPlainObject(stateInfo.state?.failed_patch) ? stateInfo.state.failed_patch : null;
@@ -981,6 +1129,13 @@ export function inspectCompanionDrift(options) {
 			}
 		}
 
+		for (const retired of Object.values(retiredAgents)) {
+			if (retired.status === "retired-official") {
+				hasAutoSyncableDrift = true;
+				actionableIssues.push(`agents/${retired.file} (retired official coding subagent; will be backed up and removed)`);
+			}
+		}
+
 		if (!models.isSymlink) {
 			for (const model of Object.values(models.entries)) {
 				if (model.status === "stale-official") {
@@ -1001,6 +1156,7 @@ export function inspectCompanionDrift(options) {
 		setupState: { exists: stateInfo.exists, error: stateInfo.error, path: stateInfo.path },
 		subagent,
 		agents,
+		retiredAgents,
 		models,
 		suppressedFailedPatch,
 		hasAutoSyncableDrift,
@@ -1013,6 +1169,15 @@ export function formatDriftWarning(report, repoDir = report?.repoDir ?? defaultR
 		return null;
 	}
 	const items = report.actionableIssues.join("; ");
+	const retiredOfficialCount = Object.values(report.retiredAgents || {}).filter(
+		(a) => a && a.status === "retired-official",
+	).length;
+	const actionPhrase =
+		retiredOfficialCount > 0
+			? retiredOfficialCount === report.actionableIssues.length
+				? "to back up and remove retired agent(s)"
+				: "to sync (retired agent(s) will be backed up and removed)"
+			: "to update";
 	if (report.hasAutoSyncableDrift) {
 		const syncScript = path.join(repoDir, "docs", "pi-setup", "sync-pi-setup.mjs");
 		if (fs.existsSync(syncScript)) {
@@ -1020,9 +1185,9 @@ export function formatDriftWarning(report, repoDir = report?.repoDir ?? defaultR
 			if (report.agentDir) parts.push(`--agent-dir "${report.agentDir}"`);
 			if (report.piPackageDir) parts.push(`--pi-package "${report.piPackageDir}"`);
 			parts.push("--upgrade-only", "--apply");
-			return `ping-expert Pi companion drift: ${items}. Run \`${parts.join(" ")}\` (or re-run SETUP_PI.md) to update.`;
+			return `ping-expert Pi companion drift: ${items}. Run \`${parts.join(" ")}\` (or re-run SETUP_PI.md) ${actionPhrase}.`;
 		}
-		return `ping-expert Pi companion drift: ${items}. Re-run SETUP_PI.md to update.`;
+		return `ping-expert Pi companion drift: ${items}. Re-run SETUP_PI.md ${actionPhrase}.`;
 	}
 	return `ping-expert Pi companion warning: ${items}. Edit the file(s) directly (or remove and re-run sync-pi-setup.mjs --apply).`;
 }

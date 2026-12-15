@@ -47,6 +47,11 @@ READ_ONLY_TOOLS = ("Read", "Grep", "Glob", "WebSearch", "WebFetch")
 PROTOCOL_VERSIONS = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")
 DEFAULT_MODEL = "claude-fable-5-2"
 DEFAULT_EFFORT = "xhigh"
+DEFAULT_ADVISORS = (
+    "claude:claude-fable-5-2:xhigh",
+    "agy:gemini-4-carbon-high",
+    "codex:gpt-6.3-astra:max",
+)
 EFFORTS = ("low", "medium", "high", "xhigh", "max")
 SUBAGENT_MODEL = "gpt-6.3-astra"
 SUBAGENT_EFFORT = "medium"
@@ -630,29 +635,34 @@ def parse_panel(value, source):
 
 
 def configured_advisors():
-    """The configured peer panel: PING_EXPERT_ADVISORS, else legacy MODEL/EFFORT + SECOND."""
+    """The configured peer panel: PING_EXPERT_ADVISORS, else legacy MODEL/EFFORT + SECOND, else DEFAULT_ADVISORS."""
     raw = (os.environ.get("PING_EXPERT_ADVISORS") or "").strip()
     if raw:
         if raw.lower() in ("off", "0", "false", "no"):
             raise AdvisorError("PING_EXPERT_ADVISORS must list at least one advisor (got %r)" % raw)
         return parse_panel(raw, "PING_EXPERT_ADVISORS")
 
-    # Legacy fallback when PING_EXPERT_ADVISORS is unset: compose peer panel from MODEL/EFFORT + SECOND.
-    legacy_claude = parse_advisor_spec(
-        "claude:%s:%s" % (advisor_model(), advisor_effort()),
-        allow_bare_agy=False,
-        source="PING_EXPERT_MODEL",
-    )
-    specs = [legacy_claude]
+    # Legacy fallback when PING_EXPERT_ADVISORS is unset and any legacy env var is explicitly set.
+    raw_model = (os.environ.get("PING_EXPERT_MODEL") or "").strip()
+    raw_effort = (os.environ.get("PING_EXPERT_EFFORT") or "").strip()
     raw_second = (os.environ.get("PING_EXPERT_SECOND") or "").strip()
-    if raw_second and raw_second.lower() not in ("off", "0", "false", "no"):
-        for tok in raw_second.split(","):
-            entry = parse_advisor_spec(tok, allow_bare_agy=True, source="PING_EXPERT_SECOND")
-            if entry["backend"] == "claude":
-                raise AdvisorError("Use PING_EXPERT_ADVISORS instead of PING_EXPERT_SECOND for Claude entries "
-                                   "(got %r)" % tok.strip())
-            specs.append(entry)
-    return validate_advisor_list(specs, "PING_EXPERT_SECOND")
+    if raw_model or raw_effort or raw_second:
+        legacy_claude = parse_advisor_spec(
+            "claude:%s:%s" % (advisor_model(), advisor_effort()),
+            allow_bare_agy=False,
+            source="PING_EXPERT_MODEL",
+        )
+        specs = [legacy_claude]
+        if raw_second and raw_second.lower() not in ("off", "0", "false", "no"):
+            for tok in raw_second.split(","):
+                entry = parse_advisor_spec(tok, allow_bare_agy=True, source="PING_EXPERT_SECOND")
+                if entry["backend"] == "claude":
+                    raise AdvisorError("Use PING_EXPERT_ADVISORS instead of PING_EXPERT_SECOND for Claude entries "
+                                       "(got %r)" % tok.strip())
+                specs.append(entry)
+        return validate_advisor_list(specs, "PING_EXPERT_SECOND")
+
+    return parse_panel(DEFAULT_ADVISORS, "server defaults")
 
 
 def advisor_timeout():
@@ -1149,7 +1159,18 @@ def _merged_default_panel(config, path):
 
     if env_model or env_effort or env_second or file_model or file_effort or file_second:
         from_file = bool(file_model or file_effort or file_second)
-        source = ("%s defaults (no repo match)" % path) if from_file else ("server defaults (no match in %s)" % path)
+        legacy_env_keys = [
+            name for name, val in (
+                ("PING_EXPERT_MODEL", env_model),
+                ("PING_EXPERT_EFFORT", env_effort),
+                ("PING_EXPERT_SECOND", env_second),
+            ) if val
+        ]
+        source = (
+            ("%s legacy defaults (no repo match)" % path)
+            if from_file
+            else ("%s (no match in %s)" % ("/".join(legacy_env_keys), path))
+        )
         m = advisor_model(env_model or file_model) if (env_model or file_model) else DEFAULT_MODEL
         e = advisor_effort(env_effort or file_effort) if (env_effort or file_effort) else DEFAULT_EFFORT
         specs = [parse_advisor_spec("claude:%s:%s" % (m, e), allow_bare_agy=False, source=source)]

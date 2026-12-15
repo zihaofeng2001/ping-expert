@@ -21,23 +21,26 @@ step and error in Step 10 rather than improvising another way.
 - **Part A (Steps 1–4) — Core `ping-expert` in Pi**: always runs. Installs this
   repository as a Pi package so Pi exposes `mcp__ping_expert__ask_expert`,
   `mcp__ping_expert__expert_reply`, and `mcp__ping_expert__expert_status` directly with
-  the right timeouts, prompt rules, and `caller_model` injection.
+  the right timeouts, prompt rules, `caller_model` injection, and the default three-expert
+  panel (`claude:claude-fable-5-2:xhigh`, `agy:gemini-4-carbon-high`,
+  `codex:gpt-6.3-astra:max`).
 - **Part B (Steps 5–9) — Optional companion stack**: runs **only** when the user's prompt
   asked for the full Pi setup (or explicitly named these pieces):
-  - Claude OAuth in Pi via the third-party package `npm:@gotgenes/pi-anthropic-auth`
-    (users should review its source and their Anthropic subscription terms before use),
+  - Claude OAuth for **main Pi sessions** via the third-party package
+    `npm:@gotgenes/pi-anthropic-auth` (users should review its source and their Anthropic
+    subscription terms before use), plus optional `claude-mythos-5-2` `models.json` catalog
+    registration if explicitly requested,
   - Ponytail (`npm:@dietrichgebert/ponytail`) installed as a filtered package that
-    loads **only** for Astra subagents (never for main Pi sessions or Claude subagents),
-  - Pi-local `subagent` workers (`codex` on `openai-codex/gpt-6.3-astra:medium`, `fable`
-    on `anthropic/claude-fable-5-2:xhigh`, and opt-in `mythos` on
-    `anthropic/claude-mythos-5-2:xhigh`).
+    loads **only** for Astra subagents (never for main Pi sessions),
+  - Pi-local coding `subagent` worker: **`codex` on `openai-codex/gpt-6.3-astra:medium`**
+    is the sole shipped coding subagent template. Claude Fable is a read-only expert
+    advisor, not a shipped coding subagent (existing unmodified `agents/fable.md` or
+    `agents/mythos.md` files from earlier versions are safely backed up and removed).
 
   **Important differences in guarantees and runtime behavior:**
-  - Unlike `ping-expert`'s read-only Claude advisor (`--tools "Read,Grep,Glob" --restricted`)
-    and sandboxed Codex subagent, Pi-local subagents are **unsandboxed child `pi`
-    processes** with write and shell tools (`read, bash, edit, write, grep, find, ls`). If
-    a `fable` or `mythos` subagent is meant only as a reviewer, restrict its frontmatter
-    `tools:` to `read, grep, find, ls`.
+  - Unlike `ping-expert`'s read-only advisors and sandboxed Codex CLI subagent, Pi's local
+    `codex` subagent is an **unsandboxed child `pi` process** with write and shell tools
+    (`read, bash, edit, write, grep, find, ls`).
   - Child subagents run with `--no-extensions --no-skills --no-mcp`, so any permission or
     sandbox extension loaded in the parent Pi session does **not** apply inside child
     subagents, and models supplied only by extension-registered providers cannot start in
@@ -58,27 +61,30 @@ Canonicalize `AGENT_DIR` (expanding a leading `~` and resolving relative paths):
 AGENT_DIR="$(python3 -c 'import os; print(os.path.abspath(os.path.expanduser(os.environ.get("PI_CODING_AGENT_DIR") or "~/.pi/agent")))')"
 ```
 
-Run `pi --version`, `python3 --version`, and `claude --version`.
+Run `pi --version`, `python3 --version`, and check the three default expert CLIs
+(`claude:claude-fable-5-2:xhigh`, `agy:gemini-4-carbon-high`, `codex:gpt-6.3-astra:max`,
+respecting any custom `PING_EXPERT_*_BIN` if set):
 
 - **No `pi` (or Pi older than 1.9.0)**: stop. Tell the user to install or upgrade Pi
   (1.9.0+ with built-in MCP support), then run this setup again.
 - **No `python3` (or older than 3.9)**: stop. Tell the user Python 3.9+ is required.
-- **No `claude`**: stop. Tell the user to install the Claude Code CLI and sign in, then
-  run this setup again. Note that Pi's Anthropic OAuth plugin does **not** replace the
-  signed-in `claude` CLI that `ping-expert`'s read-only advisor runs.
+- **`claude` (`claude --version`)**: required for `claude:` experts. Note that Pi's
+  Anthropic OAuth plugin does **not** replace the signed-in `claude` CLI that
+  `ping-expert`'s read-only advisor runs.
+- **`agy` (`command -v agy` and `agy models`)**: verify `gemini-4-carbon-high` (or any
+  requested `agy:<model>`) appears in `agy models` using a short timeout (for example,
+  10 seconds via `python3` `subprocess.run(..., timeout=10)` so an unauthenticated `agy`
+  cannot hang).
+- **`codex` (`codex --version`)**: 0.177.1+ tested for read-only Codex advisors (0.172.0+
+  for built-in `run_subagent`). Note that Pi-local `codex` subagents in Part B use Pi's
+  `openai-codex` auth, not the Codex CLI.
 
-Only if the user asked for a panel using other backends (for example
-`["claude:claude-fable-5-2:xhigh", "agy:gemini-4-carbon-high", "codex:gpt-6.3-astra:max"]`):
-
-- For each `agy:<model>` entry: check `command -v agy`, and if present verify the model
-  name appears in `agy models` using a short timeout (for example, 10 seconds via
-  `python3` `subprocess.run(..., timeout=10)` so an unauthenticated `agy` cannot hang).
-  Drop any entry whose CLI is missing, times out, or does not list that model, and report
-  why in Step 10.
-- For each `codex:<model>[:<effort>]` entry: check `codex --version` (0.177.1+ tested).
-  Drop any entry if `codex` is missing, and report why in Step 10.
-- For each `claude:<model>[:<effort>]` entry: `claude --version` was already verified
-  above.
+If **none** of the three expert CLIs (`claude`, `agy`, `codex`) is available, stop and tell
+the user to install and sign in to at least one (recommended: all three for the default
+panel), then run this setup again. If 1 or 2 are missing or unauthenticated, continue and
+report which expert CLIs are missing in Step 10 (and warn if only a single expert CLI is
+available and could be skipped by same-family matching). Do **not** freeze a reduced
+`PING_EXPERT_ADVISORS` subset unless the user explicitly asked for a smaller panel.
 
 ### 2. Install (or update) `ping-expert` as a Pi package
 
@@ -140,12 +146,16 @@ is actually needed:
   Verify the [repository setting](README.md#choose-the-advisors) with
   `python3 "$REPO_DIR/ping_expert.py" status --workdir <checkout>`.
   This updates the `repos` map in `$CONFIG_FILE`, shared with other clients.
-- **Global peer advisor panel**: only if the user asked for a global panel and Step 1
-  verified the requested CLIs/models, set `"PING_EXPERT_ADVISORS"` in `$CONFIG_FILE` (as
-  a JSON string array, for example
-  `["claude:claude-fable-5-2:xhigh", "agy:gemini-4-carbon-high", "codex:gpt-6.3-astra:max"]`,
-  or a comma-separated string) — only if neither `PING_EXPERT_ADVISORS` nor legacy
-  `PING_EXPERT_SECOND` is already configured.
+- **Global peer advisor panel**: by default, leave `"PING_EXPERT_ADVISORS"` unset so the
+  server's built-in three-expert panel (`claude:claude-fable-5-2:xhigh`,
+  `agy:gemini-4-carbon-high`, `codex:gpt-6.3-astra:max`) applies automatically. Do **not**
+  write a reduced subset just because one CLI was missing in Step 1. Only if the user
+  explicitly asked for a different global panel (and Step 1 verified the requested
+  CLIs/models), set `"PING_EXPERT_ADVISORS"` in `$CONFIG_FILE` (as a JSON string array or
+  comma-separated string) — and only if neither `PING_EXPERT_ADVISORS` nor legacy
+  `PING_EXPERT_SECOND` is already configured. (If an existing legacy key such as
+  `PING_EXPERT_MODEL`, `PING_EXPERT_EFFORT`, or `PING_EXPERT_SECOND` in `$CONFIG_FILE` or
+  the environment pins the panel instead of the three-expert default, report it in Step 10.)
 - **Built-in Codex subagents (Part A only, no Part B)**: only if the user explicitly asked
   for `ping-expert`'s built-in sandboxed Codex subagents without Part B, and
   `codex --version` succeeds, set `"PING_EXPERT_SUBAGENTS": "on"` in `$CONFIG_FILE`
@@ -279,11 +289,12 @@ preview the plan, then run with `--apply`:
   --apply
 ```
 
-Pass `--include-mythos` **only** if the user explicitly asked for Claude Mythos (Mythos
-requires approved Anthropic organization access). If `mythos.md` or
-`anthropic/claude-mythos-5-2` already exists on disk as an unmodified outdated official
-template, `sync-pi-setup.mjs` upgrades it in place even without `--include-mythos`, while
-never creating opt-in Mythos files unless `--include-mythos` is passed.
+Pass `--include-mythos` **only** if the user explicitly asked to register Claude Mythos
+(`anthropic/claude-mythos-5-2`) in `$AGENT_DIR/models.json` for **main Pi sessions**
+(Mythos requires approved Anthropic organization access; `--include-mythos` never installs
+a coding subagent). If `anthropic/claude-mythos-5-2` already exists in `models.json` as an
+unmodified outdated official entry, `sync-pi-setup.mjs` upgrades it in place even without
+`--include-mythos`.
 
 What `sync-pi-setup.mjs --apply` touches, skips, and backs up:
 
@@ -304,15 +315,22 @@ What `sync-pi-setup.mjs --apply` touches, skips, and backs up:
     directory into place safely (including across filesystems such as `/tmp` -> NFS `$HOME`).
     If `git apply` fails, it leaves `$AGENT_DIR/extensions/subagent` untouched; do **not**
     improvise a manual merge.
-- **`$AGENT_DIR/agents/{codex,fable,mythos}.md`**:
-  - Missing target: installs the official template from `$REPO_DIR/docs/pi-setup/agents/`.
+- **`$AGENT_DIR/agents/codex.md`** (the sole Pi-local coding subagent, on
+  `openai-codex/gpt-6.3-astra:medium`) and retired official templates (`fable.md`,
+  `mythos.md`):
+  - Missing `codex.md`: installs the official template from `$REPO_DIR/docs/pi-setup/agents/codex.md`.
   - Matches current template SHA-256: leaves untouched (`up-to-date`).
   - Matches a known prior official template SHA-256 (from `pi/companion-drift.mjs` or
     `$AGENT_DIR/.ping-expert-pi-setup.json`): backs up the old file to
     `$AGENT_DIR/backups/ping-expert-setup-<timestamp>/agents/` and upgrades it in place.
-  - Differs from all official template hashes (customized, e.g. narrowed `tools:` on
-    `fable.md` or pre-marker manual files): leaves untouched and reports a warning
-    (calling out deprecated historical models such as `openai-codex/gpt-6.2-astra`).
+  - Differs from all official template hashes (customized or symlinked): leaves untouched
+    and reports a warning (calling out deprecated historical models such as
+    `openai-codex/gpt-6.2-astra`).
+  - Retired official templates (`fable.md`, `mythos.md` from earlier versions): if a regular
+    file matches an authoritative retired official SHA-256 from `pi/companion-drift.mjs`,
+    copies and verifies it under `$AGENT_DIR/backups/ping-expert-setup-<timestamp>/agents/`
+    and removes it so only Astra (`codex`) remains as a managed coding subagent. Any
+    customized or symlinked copy is left untouched with a warning.
 - **`$AGENT_DIR/models.json`**:
   - Inspects existing entries **first** using recursive key-sorted canonical JSON SHA-256
     so formatting/indentation differences do not cause false mismatches.
@@ -417,7 +435,10 @@ Then report to the user:
 - which files were created, upgraded, backed up, or skipped (and why, including any
   `untested_base` note, customized `agents/*.md` / `models.json` files left untouched, or
   deprecated-model warnings from Step 8 / Step 10),
-- which peer advisor(s) and whether the Part B companion stack are enabled,
+- which peer advisor(s) are active, which of the three default expert CLIs (`claude`, `agy`
+  with `gemini-4-carbon-high`, `codex`) are ready or missing (and how to install/sign in to
+  missing CLIs or narrow the panel with `set-advisors` / `PING_EXPERT_ADVISORS`, plus any
+  legacy setting pinning the panel), and whether the Part B companion stack is enabled,
 - any `mcp.json` or `PING_EXPERT_SUBAGENTS` conflict found,
 - exact login commands for any provider whose `pi auth check` was not `ready` (for example
   `pi auth login anthropic`, `pi auth login openai-codex`, or `pi auth login google-ai-ultra`),

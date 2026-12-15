@@ -491,11 +491,10 @@ describe("docs/pi-setup companion helpers & assets", () => {
 		assert.doesNotMatch(patch, /getAgentDir\(\)/);
 		const verifyScript = fs.readFileSync(path.join(root, "docs", "pi-setup", "verify-pi-setup.mjs"), "utf8");
 		assert.match(verifyScript, /DefaultResourceLoader/);
-		for (const agent of ["codex.md", "fable.md", "mythos.md"]) {
-			const content = fs.readFileSync(path.join(root, "docs", "pi-setup", "agents", agent), "utf8");
-			assert.match(content, /managed-by: ping-expert SETUP_PI\.md/);
-		}
+		const shippedAgents = fs.readdirSync(path.join(root, "docs", "pi-setup", "agents")).filter((f) => f.endsWith(".md")).sort();
+		assert.deepEqual(shippedAgents, ["codex.md"]);
 		const codexAgent = fs.readFileSync(path.join(root, "docs", "pi-setup", "agents", "codex.md"), "utf8");
+		assert.match(codexAgent, /managed-by: ping-expert SETUP_PI\.md/);
 		assert.match(codexAgent, /model: openai-codex\/gpt-6\.3-astra:medium/);
 		const pkg = JSON.parse(fs.readFileSync(path.join(root, "package.json"), "utf8"));
 		assert.ok(pkg.files.includes("pi/"));
@@ -526,6 +525,10 @@ describe("docs/pi-setup companion helpers & assets", () => {
 			fs.readdirSync(path.join(docsDir, "agents")).filter((f) => f.endsWith(".md")).sort(),
 			Object.keys(COMPANION_MANIFEST.agents).sort(),
 		);
+		assert.deepEqual(Object.keys(COMPANION_MANIFEST.agents), ["codex.md"]);
+		assert.deepEqual(Object.keys(COMPANION_MANIFEST.retiredAgents).sort(), ["fable.md", "mythos.md"]);
+		assert.equal(sha256Text(RETIRED_FABLE_MD), COMPANION_MANIFEST.retiredAgents["fable.md"].sha256s[0]);
+		assert.equal(sha256Text(RETIRED_MYTHOS_MD), COMPANION_MANIFEST.retiredAgents["mythos.md"].sha256s[0]);
 		assert.ok(
 			COMPANION_MANIFEST.agents["codex.md"].historySha256s.includes(
 				"4e50886a15b329168c0462d7919f0a4ae50d895ac1cb40d342ac6ed01ca6f459",
@@ -543,6 +546,42 @@ describe("docs/pi-setup companion helpers & assets", () => {
 		}
 	});
 });
+
+const RETIRED_FABLE_MD = `---
+name: fable
+description: Coding subagent powered by Anthropic Claude Fable 5.2 (claude-fable-5-2:xhigh) with full file and shell tools
+tools: read, bash, edit, write, grep, find, ls
+model: anthropic/claude-fable-5-2:xhigh
+---
+
+<!-- managed-by: ping-expert SETUP_PI.md -->
+
+You are an autonomous coding subagent working in an isolated context window for a parent orchestrator agent.
+
+Rules:
+- Complete the assigned task end-to-end using the available tools, and verify your changes (tests/checks) when applicable.
+- Stay strictly within your assigned files and scope: other subagents may be editing other files in the same repository concurrently.
+- Do not commit, push, or reset git state unless the task explicitly asks for it.
+- Keep your final report concise and factual: list files changed, key edits, verification commands run with results, and any remaining caveats.
+`;
+
+const RETIRED_MYTHOS_MD = `---
+name: mythos
+description: Coding subagent powered by Anthropic Claude Mythos 5.2 (claude-mythos-5-2:xhigh) with full file and shell tools
+tools: read, bash, edit, write, grep, find, ls
+model: anthropic/claude-mythos-5-2:xhigh
+---
+
+<!-- managed-by: ping-expert SETUP_PI.md -->
+
+You are an autonomous coding subagent working in an isolated context window for a parent orchestrator agent.
+
+Rules:
+- Complete the assigned task end-to-end using the available tools, and verify your changes (tests/checks) when applicable.
+- Stay strictly within your assigned files and scope: other subagents may be editing other files in the same repository concurrently.
+- Do not commit, push, or reset git state unless the task explicitly asks for it.
+- Keep your final report concise and factual: list files changed, key edits, verification commands run with results, and any remaining caveats.
+`;
 
 const OLD_07X_CODEX_MD = `---
 name: codex
@@ -685,17 +724,18 @@ describe("companion drift detection, verification, and sync", () => {
 				path.join(root, "docs", "pi-setup", "agents", "codex.md"),
 				path.join(upToDate, "agents", "codex.md"),
 			);
-			// Customized fable.md (narrowed tools) must NOT spam startup warnings
-			const customFable = fs
-				.readFileSync(path.join(root, "docs", "pi-setup", "agents", "fable.md"), "utf8")
-				.replace("tools: read, bash, edit, write, grep, find, ls", "tools: read, grep, find, ls");
+			// Customized retired fable.md (narrowed tools) must NOT spam startup warnings
+			const customFable = RETIRED_FABLE_MD.replace(
+				"tools: read, bash, edit, write, grep, find, ls",
+				"tools: read, grep, find, ls",
+			);
 			fs.writeFileSync(path.join(upToDate, "agents", "fable.md"), customFable);
 
 			const cleanReport = inspectCompanionDrift({ agentDir: upToDate, repoDir: root, piPackageDir: pi110 });
 			assert.equal(cleanReport.detected, true);
 			assert.equal(cleanReport.subagent.status, "up-to-date");
 			assert.equal(cleanReport.subagent.piVersionDiffers, true);
-			assert.equal(cleanReport.agents["fable.md"].status, "customized");
+			assert.equal(cleanReport.retiredAgents["fable.md"].status, "customized");
 			assert.deepEqual(cleanReport.actionableIssues, []);
 			assert.equal(checkStartupCompanionDrift(upToDate, { repoDir: root, piPackageDir: pi110 }), null);
 
@@ -846,10 +886,10 @@ describe("companion drift detection, verification, and sync", () => {
 			);
 			assert.equal(resolveModelInRuntime(fakeRuntime, splitModelSpec("claude-fable-5-2:xhigh")).resolved, true);
 
-			// Stale official codex.md fails under --expect-companion even when gpt-6.2-astra exists in runtime
+			// Stale official codex.md and retired official fable.md both fail under --expect-companion
 			fs.mkdirSync(path.join(tmp, "agents"), { recursive: true });
 			fs.writeFileSync(path.join(tmp, "agents", "codex.md"), OLD_07X_CODEX_MD);
-			fs.copyFileSync(path.join(root, "docs", "pi-setup", "agents", "fable.md"), path.join(tmp, "agents", "fable.md"));
+			fs.writeFileSync(path.join(tmp, "agents", "fable.md"), RETIRED_FABLE_MD);
 			const staleEval = evaluateCompanionDriftChecks({
 				companionDrift: inspectCompanionDrift({ agentDir: tmp, repoDir: root, piPackageDir: "" }),
 				modelRuntime: fakeRuntime,
@@ -857,6 +897,7 @@ describe("companion drift detection, verification, and sync", () => {
 				expectMythos: false,
 			});
 			assert.ok(staleEval.failures.some((f) => f.includes("agents/codex.md") && f.includes("outdated official template")));
+			assert.ok(staleEval.failures.some((f) => f.includes("agents/fable.md") && f.includes("retired official coding subagent")));
 
 			// Customized codex.md with nonexistent model fails even though it's customized
 			fs.writeFileSync(
@@ -871,13 +912,11 @@ describe("companion drift detection, verification, and sync", () => {
 			});
 			assert.ok(brokenEval.failures.some((f) => f.includes("does not resolve in ModelRuntime")));
 
-			// Customized codex.md omitting model + customized fable.md with valid model -> warnings only, zero failures
+			// Customized codex.md omitting model + customized retired fable.md -> warnings only, zero failures
 			fs.writeFileSync(path.join(tmp, "agents", "codex.md"), "---\nname: codex\n---\ncustom\n");
 			fs.writeFileSync(
 				path.join(tmp, "agents", "fable.md"),
-				fs
-					.readFileSync(path.join(root, "docs", "pi-setup", "agents", "fable.md"), "utf8")
-					.replace("tools: read, bash, edit, write, grep, find, ls", "tools: read, grep, find, ls"),
+				RETIRED_FABLE_MD.replace("tools: read, bash, edit, write, grep, find, ls", "tools: read, grep, find, ls"),
 			);
 			const customEval = evaluateCompanionDriftChecks({
 				companionDrift: inspectCompanionDrift({ agentDir: tmp, repoDir: root, piPackageDir: "" }),
@@ -887,13 +926,38 @@ describe("companion drift detection, verification, and sync", () => {
 			});
 			assert.deepEqual(customEval.failures, []);
 			assert.ok(customEval.warnings.some((w) => w.includes("omits frontmatter model")));
-			assert.ok(customEval.warnings.some((w) => w.includes("agents/fable.md is customized")));
+			assert.ok(customEval.warnings.some((w) => w.includes("agents/fable.md is a customized copy of a retired coding subagent")));
+
+			// expectMythos: true succeeds with NO mythos.md (Mythos is model-catalog only, never a coding subagent)
+			fs.copyFileSync(path.join(root, "docs", "pi-setup", "agents", "codex.md"), path.join(tmp, "agents", "codex.md"));
+			fs.unlinkSync(path.join(tmp, "agents", "fable.md"));
+			const mythosEval = evaluateCompanionDriftChecks({
+				companionDrift: inspectCompanionDrift({ agentDir: tmp, repoDir: root, piPackageDir: "" }),
+				modelRuntime: fakeRuntime,
+				expectCompanion: true,
+				expectMythos: true,
+			});
+			assert.deepEqual(mythosEval.failures, []);
+			assert.deepEqual(mythosEval.warnings, []);
+
+			// Part A-only users (expectCompanion: false, undetected) are not warned about unrelated broken symlinks
+			const partADir = path.join(tmp, "part-a-broken-sym");
+			fs.mkdirSync(path.join(partADir, "agents"), { recursive: true });
+			fs.symlinkSync(path.join(tmp, "missing-retired.md"), path.join(partADir, "agents", "fable.md"));
+			const partAEval = evaluateCompanionDriftChecks({
+				companionDrift: inspectCompanionDrift({ agentDir: partADir, repoDir: root, piPackageDir: "" }),
+				modelRuntime: fakeRuntime,
+				expectCompanion: false,
+				expectMythos: false,
+			});
+			assert.deepEqual(partAEval.failures, []);
+			assert.deepEqual(partAEval.warnings, []);
 		} finally {
 			fs.rmSync(tmp, { recursive: true, force: true });
 		}
 	});
 
-	it("sync-pi-setup upgrades stale official agents/models safely, preserves customizations, and stays idempotent", () => {
+	it("sync-pi-setup upgrades stale official agents/models safely, removes retired official agents, preserves customizations, and stays idempotent", () => {
 		const tmp = makeTempDir();
 		const root = fileURLToPath(new URL("..", import.meta.url));
 		try {
@@ -901,14 +965,14 @@ describe("companion drift detection, verification, and sync", () => {
 			fs.mkdirSync(path.join(agentDir, "agents"), { recursive: true });
 			// 1. Stale 0.7.x codex.md (should upgrade + back up)
 			fs.writeFileSync(path.join(agentDir, "agents", "codex.md"), OLD_07X_CODEX_MD);
-			// 2. Customized fable.md with narrowed tools (must remain untouched)
-			const customFable = fs
-				.readFileSync(path.join(root, "docs", "pi-setup", "agents", "fable.md"), "utf8")
-				.replace("tools: read, bash, edit, write, grep, find, ls", "tools: read, grep, find, ls");
+			// 2. Customized retired fable.md with narrowed tools (must remain untouched)
+			const customFable = RETIRED_FABLE_MD.replace(
+				"tools: read, bash, edit, write, grep, find, ls",
+				"tools: read, grep, find, ls",
+			);
 			fs.writeFileSync(path.join(agentDir, "agents", "fable.md"), customFable);
-			// 3. Already-present stale official mythos.md (should upgrade even without --include-mythos)
-			const staleMythos = "---\nname: mythos\nmodel: anthropic/claude-mythos-5-1:xhigh\n---\n<!-- managed-by: ping-expert SETUP_PI.md -->\n";
-			fs.writeFileSync(path.join(agentDir, "agents", "mythos.md"), staleMythos);
+			// 3. Unmodified retired official mythos.md (should back up and remove)
+			fs.writeFileSync(path.join(agentDir, "agents", "mythos.md"), RETIRED_MYTHOS_MD);
 			// 4. models.json with stale official gpt-6.3-astra (different indentation) + customized mythos + other provider
 			const staleAstra = { id: "gpt-6.3-astra", api: "openai-codex-responses", contextWindow: 128000 };
 			const customMythosModel = { id: "claude-mythos-5-2", api: "anthropic-messages", contextWindow: 500000 };
@@ -930,7 +994,7 @@ describe("companion drift detection, verification, and sync", () => {
 				path.join(agentDir, SETUP_STATE_FILENAME),
 				JSON.stringify({
 					version: 1,
-					agent_templates: { "mythos.md": sha256Text(staleMythos) },
+					agent_templates: { "mythos.md": sha256Text(RETIRED_MYTHOS_MD) },
 					model_entries: { "openai-codex/gpt-6.3-astra": sha256CanonicalJson(staleAstra) },
 				}),
 			);
@@ -947,13 +1011,14 @@ describe("companion drift detection, verification, and sync", () => {
 			assert.equal(dryRun.mode, "check");
 			assert.equal(dryRun.backupDir, null);
 			assert.equal(dryRun.agents.items["codex.md"].action, "upgrade");
-			assert.equal(dryRun.agents.items["fable.md"].action, "skip-customized");
-			assert.equal(dryRun.agents.items["mythos.md"].action, "upgrade");
+			assert.equal(dryRun.agents.retired["fable.md"].action, "skip-customized");
+			assert.equal(dryRun.agents.retired["mythos.md"].action, "remove-retired");
 			assert.equal(dryRun.models.items["openai-codex/gpt-6.3-astra"].action, "upgrade");
 			assert.equal(dryRun.models.items["anthropic/claude-mythos-5-2"].action, "skip-customized");
 			assert.equal(fs.existsSync(path.join(agentDir, "backups")), false);
+			assert.equal(fs.existsSync(path.join(agentDir, "agents", "mythos.md")), true);
 
-			// Apply performs backups and upgrades safely
+			// Apply performs backups, upgrades codex.md, removes retired mythos.md, and preserves custom fable.md
 			const applied = runSync({
 				agentDir,
 				repoDir: root,
@@ -970,9 +1035,10 @@ describe("companion drift detection, verification, and sync", () => {
 				sha256FileNormalized(path.join(agentDir, "agents", "codex.md")),
 				COMPANION_MANIFEST.agents["codex.md"].currentSha256,
 			);
+			assert.equal(fs.existsSync(path.join(agentDir, "agents", "mythos.md")), false);
 			assert.equal(
-				sha256FileNormalized(path.join(agentDir, "agents", "mythos.md")),
-				COMPANION_MANIFEST.agents["mythos.md"].currentSha256,
+				sha256FileNormalized(path.join(applied.backupDir, "agents", "mythos.md")),
+				COMPANION_MANIFEST.retiredAgents["mythos.md"].sha256s[0],
 			);
 			assert.equal(fs.readFileSync(path.join(agentDir, "agents", "fable.md"), "utf8"), customFable);
 
@@ -986,10 +1052,11 @@ describe("companion drift detection, verification, and sync", () => {
 			assert.deepEqual(updatedModels.providers.anthropic.models, [customMythosModel]);
 			assert.deepEqual(updatedModels.providers.custom, { baseUrl: "https://example.invalid", models: [] });
 
-			// Recorded state only tracks verified official templates/entries, never customized ones
+			// Recorded state only tracks verified official active templates/entries, never customized or retired ones
 			const state = JSON.parse(fs.readFileSync(path.join(agentDir, SETUP_STATE_FILENAME), "utf8"));
 			assert.equal(state.agent_templates["codex.md"], COMPANION_MANIFEST.agents["codex.md"].currentSha256);
 			assert.equal(state.agent_templates["fable.md"], undefined);
+			assert.equal(state.agent_templates["mythos.md"], undefined);
 			assert.equal(
 				state.model_entries["openai-codex/gpt-6.3-astra"],
 				COMPANION_MANIFEST.models["openai-codex/gpt-6.3-astra"].currentCanonicalSha256,
@@ -1002,6 +1069,7 @@ describe("companion drift detection, verification, and sync", () => {
 			assert.equal(second.backupDir, null);
 			assert.equal(second.stateWritten, false);
 			assert.equal(second.agents.items["codex.md"].action, "up-to-date");
+			assert.equal(second.agents.retired["mythos.md"].action, "absent");
 			assert.equal(second.models.items["openai-codex/gpt-6.3-astra"].action, "up-to-date");
 		} finally {
 			fs.rmSync(tmp, { recursive: true, force: true });
@@ -1169,7 +1237,7 @@ describe("companion drift detection, verification, and sync", () => {
 			fs.symlinkSync(path.join(tmp, "does-not-exist-models.json"), path.join(symDir, "models.json"));
 			const symSync = runSync({ agentDir: symDir, repoDir: root, skipSubagent: true, apply: true });
 			assert.equal(symSync.agents.items["codex.md"].action, "skip-symlink");
-			assert.equal(symSync.agents.items["fable.md"].action, "skip-symlink");
+			assert.equal(symSync.agents.retired["fable.md"].action, "skip-symlink");
 			assert.equal(symSync.models.action, "skip-symlink");
 			assert.equal(fs.lstatSync(path.join(symDir, "agents", "codex.md")).isSymbolicLink(), true);
 			assert.equal(fs.lstatSync(path.join(symDir, "agents", "fable.md")).isSymbolicLink(), true);
@@ -1241,7 +1309,7 @@ describe("companion drift detection, verification, and sync", () => {
 			assert.equal(badStateRes.stateWritten, false);
 			assert.equal(fs.readFileSync(path.join(badStateDir, SETUP_STATE_FILENAME), "utf8"), futureState);
 
-			// --upgrade-only upgrades stale codex.md without creating absent fable.md or models.json
+			// --upgrade-only upgrades stale codex.md without creating models.json, and --include-mythos never creates mythos.md
 			const upgDir = path.join(tmp, "upgrade-only");
 			fs.mkdirSync(path.join(upgDir, "agents"), { recursive: true });
 			fs.writeFileSync(path.join(upgDir, "agents", "codex.md"), OLD_07X_CODEX_MD);
@@ -1249,14 +1317,17 @@ describe("companion drift detection, verification, and sync", () => {
 				agentDir: upgDir,
 				repoDir: root,
 				skipSubagent: true,
+				includeMythos: true,
 				upgradeOnly: true,
 				apply: true,
 			});
 			assert.equal(upgRes.ok, true);
 			assert.equal(upgRes.agents.items["codex.md"].action, "upgrade");
-			assert.equal(upgRes.agents.items["fable.md"].action, "skip-upgrade-only");
+			assert.equal(upgRes.agents.retired["fable.md"].action, "absent");
+			assert.equal(upgRes.agents.retired["mythos.md"].action, "absent");
 			assert.equal(upgRes.models.items["openai-codex/gpt-6.3-astra"].action, "skip-upgrade-only");
 			assert.equal(fs.existsSync(path.join(upgDir, "agents", "fable.md")), false);
+			assert.equal(fs.existsSync(path.join(upgDir, "agents", "mythos.md")), false);
 			assert.equal(fs.existsSync(path.join(upgDir, "models.json")), false);
 
 			// Invalid marker fails closed; invalid --pi-package fails even on up-to-date subagent; failed patch suppresses repeat nag
@@ -1366,6 +1437,139 @@ describe("companion drift detection, verification, and sync", () => {
 			});
 			assert.equal(legSync.subagent.action, "skip-customized");
 			assert.match(fs.readFileSync(path.join(legSub, "agents.ts"), "utf8"), /hand-edited legacy/);
+		} finally {
+			fs.rmSync(tmp, { recursive: true, force: true });
+		}
+	});
+
+	it("backs up and removes retired official coding subagents safely while guarding custom, symlink, and backup-error cases", () => {
+		const tmp = makeTempDir();
+		const root = fileURLToPath(new URL("..", import.meta.url));
+		try {
+			// 1. Retired-only installation is detected, produces backup-and-remove toast, and cleans up cleanly
+			const retiredOnly = path.join(tmp, "retired-only");
+			fs.mkdirSync(path.join(retiredOnly, "agents"), { recursive: true });
+			fs.writeFileSync(path.join(retiredOnly, "agents", "fable.md"), RETIRED_FABLE_MD);
+			const retiredDrift = inspectCompanionDrift({ agentDir: retiredOnly, repoDir: root, piPackageDir: "" });
+			assert.equal(retiredDrift.detected, true);
+			assert.equal(retiredDrift.hasAutoSyncableDrift, true);
+			assert.equal(retiredDrift.retiredAgents["fable.md"].status, "retired-official");
+			const retiredToast = checkStartupCompanionDrift(retiredOnly, { repoDir: root, piPackageDir: "" });
+			assert.ok(retiredToast);
+			assert.match(retiredToast, /agents\/fable\.md/);
+			assert.match(retiredToast, /to back up and remove retired agent\(s\)/);
+
+			// --skip-agents leaves retired official file untouched
+			const skipped = runSync({
+				agentDir: retiredOnly,
+				repoDir: root,
+				skipSubagent: true,
+				skipAgents: true,
+				skipModels: true,
+				apply: true,
+			});
+			assert.equal(skipped.agents.action, "skipped-by-flag");
+			assert.equal(fs.existsSync(path.join(retiredOnly, "agents", "fable.md")), true);
+
+			// --upgrade-only --apply backs up and removes retired fable.md; subsequent drift check is clean
+			const removed = runSync({
+				agentDir: retiredOnly,
+				repoDir: root,
+				skipSubagent: true,
+				skipModels: true,
+				upgradeOnly: true,
+				apply: true,
+			});
+			assert.equal(removed.ok, true);
+			assert.equal(removed.agents.retired["fable.md"].action, "remove-retired");
+			assert.equal(removed.agents.retired["fable.md"].applied, true);
+			assert.equal(fs.existsSync(path.join(retiredOnly, "agents", "fable.md")), false);
+			assert.equal(
+				sha256FileNormalized(removed.agents.retired["fable.md"].backupPath),
+				COMPANION_MANIFEST.retiredAgents["fable.md"].sha256s[0],
+			);
+			const afterRemoval = inspectCompanionDrift({ agentDir: retiredOnly, repoDir: root, piPackageDir: "" });
+			assert.equal(afterRemoval.detected, false);
+			assert.deepEqual(afterRemoval.actionableIssues, []);
+
+			// 2. --include-mythos installs models.json entry ONLY and never creates mythos.md or fable.md
+			const freshMythos = path.join(tmp, "fresh-mythos");
+			const freshRes = runSync({
+				agentDir: freshMythos,
+				repoDir: root,
+				skipSubagent: true,
+				includeMythos: true,
+				apply: true,
+			});
+			assert.equal(freshRes.ok, true);
+			assert.equal(fs.existsSync(path.join(freshMythos, "agents", "codex.md")), true);
+			assert.equal(fs.existsSync(path.join(freshMythos, "agents", "fable.md")), false);
+			assert.equal(fs.existsSync(path.join(freshMythos, "agents", "mythos.md")), false);
+			const freshModels = JSON.parse(fs.readFileSync(path.join(freshMythos, "models.json"), "utf8"));
+			assert.ok(freshModels.providers.anthropic.models.some((m: any) => m.id === "claude-mythos-5-2"));
+
+			// 3. State-only hash tamper must NEVER authorize deleting a customized retired agent
+			const tamperDir = path.join(tmp, "state-tamper");
+			fs.mkdirSync(path.join(tamperDir, "agents"), { recursive: true });
+			const customBody = "---\nname: fable\n---\nuser custom prompt\n";
+			fs.writeFileSync(path.join(tamperDir, "agents", "fable.md"), customBody);
+			fs.writeFileSync(
+				path.join(tamperDir, SETUP_STATE_FILENAME),
+				JSON.stringify({ version: 1, agent_templates: { "fable.md": sha256Text(customBody) }, model_entries: {} }),
+			);
+			const tamperRes = runSync({
+				agentDir: tamperDir,
+				repoDir: root,
+				skipSubagent: true,
+				skipModels: true,
+				upgradeOnly: true,
+				apply: true,
+			});
+			assert.equal(tamperRes.ok, true);
+			assert.equal(tamperRes.agents.retired["fable.md"].action, "skip-customized");
+			assert.equal(fs.readFileSync(path.join(tamperDir, "agents", "fable.md"), "utf8"), customBody);
+
+			// 4. Symlinked agents/ parent directory prevents unlinking retired agents inside it
+			const parentSymDir = path.join(tmp, "parent-sym");
+			const realAgentsDir = path.join(tmp, "real-agents");
+			fs.mkdirSync(parentSymDir, { recursive: true });
+			fs.mkdirSync(realAgentsDir, { recursive: true });
+			fs.writeFileSync(path.join(realAgentsDir, "fable.md"), RETIRED_FABLE_MD);
+			fs.symlinkSync(realAgentsDir, path.join(parentSymDir, "agents"));
+			const parentSymRes = runSync({
+				agentDir: parentSymDir,
+				repoDir: root,
+				skipSubagent: true,
+				skipModels: true,
+				upgradeOnly: true,
+				apply: true,
+			});
+			assert.equal(parentSymRes.agents.retired["fable.md"].action, "skip-symlink");
+			assert.equal(parentSymRes.agents.retired["fable.md"].parentSymlink, true);
+			assert.equal(fs.existsSync(path.join(realAgentsDir, "fable.md")), true);
+
+			// 5. Backup failure aborts deletion and preserves the original retired file
+			const backupErrDir = path.join(tmp, "backup-err");
+			fs.mkdirSync(path.join(backupErrDir, "agents"), { recursive: true });
+			fs.writeFileSync(path.join(backupErrDir, "agents", "fable.md"), RETIRED_FABLE_MD);
+			// Blocking regular file where backups/ directory must be created
+			fs.writeFileSync(path.join(backupErrDir, "backups"), "not a directory\n");
+			const backupErrRes = runSync({
+				agentDir: backupErrDir,
+				repoDir: root,
+				skipSubagent: true,
+				skipModels: true,
+				upgradeOnly: true,
+				apply: true,
+			});
+			assert.equal(backupErrRes.ok, false);
+			assert.equal(backupErrRes.agents.retired["fable.md"].action, "error-remove-retired");
+			assert.equal(fs.existsSync(path.join(backupErrDir, "agents", "fable.md")), true);
+			assert.equal(fs.readFileSync(path.join(backupErrDir, "agents", "fable.md"), "utf8"), RETIRED_FABLE_MD);
+			assert.deepEqual(
+				fs.readdirSync(path.join(backupErrDir, "agents")).filter((f) => f.startsWith(".tmp-ping-expert-retire-")),
+				[],
+			);
 		} finally {
 			fs.rmSync(tmp, { recursive: true, force: true });
 		}

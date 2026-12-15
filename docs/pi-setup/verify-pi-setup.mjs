@@ -147,11 +147,9 @@ export function evaluateCompanionDriftChecks({ companionDrift, modelRuntime, exp
 		warnings.push("could not verify Pi upstream subagent files");
 	}
 
-	// 2. Agent templates & frontmatter model resolution
+	// 2. Active agent templates & frontmatter model resolution
 	for (const agent of Object.values(companionDrift.agents)) {
-		const isRequired = Boolean(
-			expectCompanion && (agent.required || (agent.file === "mythos.md" && expectMythos)),
-		);
+		const isRequired = Boolean(expectCompanion && agent.required);
 		const shouldCheckPresent = Boolean(agent.exists && relevant);
 
 		let modelCheck = null;
@@ -239,6 +237,30 @@ export function evaluateCompanionDriftChecks({ companionDrift, modelRuntime, exp
 			shouldCheckPresent
 		) {
 			warnings.push(`agents/${agent.file} omits frontmatter model (inherits parent dispatch defaults)`);
+		}
+	}
+
+	// 2b. Retired official coding subagents (fable.md, mythos.md)
+	for (const retired of Object.values(companionDrift.retiredAgents || {})) {
+		if (!retired.exists) continue;
+		if (retired.status === "retired-official") {
+			const msg = `agents/${retired.file} is a retired official coding subagent; run docs/pi-setup/sync-pi-setup.mjs --upgrade-only --apply to back up and remove it`;
+			if (expectCompanion) failures.push(msg);
+			else if (relevant) warnings.push(msg);
+		} else if (retired.status === "symlink") {
+			if (retired.brokenSymlink && relevant) {
+				warnings.push(`agents/${retired.file} is a broken symlink (retired coding subagent); remove manually if unwanted`);
+			} else if (relevant) {
+				warnings.push(`agents/${retired.file} is behind a symlink (retired coding subagent); remove manually if unwanted`);
+			}
+		} else if (retired.status === "customized") {
+			if (relevant) {
+				warnings.push(`agents/${retired.file} is a customized copy of a retired coding subagent; remove manually if you only want Astra (codex)`);
+			}
+		} else if (retired.status === "unreadable") {
+			const msg = `agents/${retired.file} could not be read (${retired.error || "unreadable"})`;
+			if (expectCompanion) failures.push(msg);
+			else if (relevant) warnings.push(msg);
 		}
 	}
 
@@ -417,6 +439,9 @@ async function main() {
 				currentPiVersion: companionDrift.subagent.currentPiVersion,
 				untestedBase: companionDrift.subagent.untestedBase,
 			},
+			retiredAgents: Object.fromEntries(
+				Object.entries(companionDrift.retiredAgents || {}).map(([k, v]) => [k, v.status]),
+			),
 			models: Object.fromEntries(
 				Object.entries(companionDrift.models.entries).map(([k, v]) => [k, v.status]),
 			),
