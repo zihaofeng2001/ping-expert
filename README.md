@@ -9,7 +9,7 @@ the experts' takes, and tells you what it decided in its own words.
 | Main session | Install | Upgrade | Who writes code when you delegate? |
 |---|---|---|---|
 | Antigravity (`agy`) | [Install](#quick-setup-with-antigravity) | [Upgrade](#agy-cli-and-rules) | With Codex installed: `run_subagent` → Codex CLI → GPT-6.3-Astra (`medium`), sandboxed |
-| Pi (`pi`) | [Install](#quick-setup-with-pi) | [Upgrade](#pi-package-and-local-subagents) | With the optional companion setup: `subagent` → child Pi process → Astra (`medium`) or Fable (`xhigh`), unsandboxed |
+| Pi (`pi`) | [Install](#quick-setup-with-pi) | [Upgrade](#pi-package-and-local-subagents) | With the optional companion setup: `subagent` → child Pi process → Astra (`medium`), unsandboxed |
 
 Both clients use the same `ping-expert` MCP server program for reviews. **Claude Fable
 is the only expert by default.** Because experts in the calling model's family are
