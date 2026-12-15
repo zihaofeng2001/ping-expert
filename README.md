@@ -9,7 +9,7 @@ the experts' takes, and tells you what it decided in its own words.
 | Main session | Install | Upgrade | Who writes code when you delegate? |
 |---|---|---|---|
 | Antigravity (`agy`) | [Install](#quick-setup-with-antigravity) | [Upgrade](#agy-cli-and-rules) | With Codex installed: `run_subagent` → Codex CLI → GPT-6.3-Astra (`medium`), sandboxed |
-| Pi (`pi`) | [Install](#quick-setup-with-pi) | [Upgrade](#pi-package-and-local-subagents) | With the optional companion setup: `subagent` → child Pi process → Astra (`medium`), unsandboxed |
+| Pi (`pi`) | [Install](#quick-setup-with-pi) | [Upgrade](#pi-package-and-local-subagents) | With the optional companion setup: `subagent` → child Pi process → GPT-6.3-Astra (`medium`), unsandboxed |
 
 Both clients use the same `ping-expert` MCP server program for reviews. **By default,
 every review queries three read-only experts in parallel: Claude Fable 5.2 (`xhigh`),
@@ -58,7 +58,7 @@ The package bundles `ping_expert.py` and registers the MCP tools and prompt rule
 You don't need a separate `ping-expert` CLI or an `mcp.json` edit. The package alone
 does **not** install Pi-local coding subagents.
 
-**For reviews and Pi-local Astra coding subagent**, paste this into `pi` instead. It also
+**For reviews and the Pi-local GPT-6.3-Astra (`medium`) coding subagent**, paste this into `pi` instead. It also
 works if you already installed the package:
 
 ```text
@@ -72,7 +72,7 @@ changed, and any `pi auth login` commands I still need to run.
 Pi-local coding subagent, **`codex` (GPT-6.3-Astra `medium`)**, with Ponytail loaded only
 for Astra subagents. It also installs third-party Claude OAuth for using Claude in your
 **main Pi session** (plus opt-in `claude-mythos-5-2` `models.json` registration if you
-ask for Claude Mythos in that prompt — never as a coding subagent). For the Astra
+ask for Claude Mythos in that prompt — never as a coding subagent). For the GPT-6.3-Astra
 subagent, sign in through Pi with `pi auth login openai-codex` if needed.
 
 This local `codex` subagent has **unsandboxed file and shell access**. Keep
@@ -175,9 +175,10 @@ providers.
 
 The server automatically skips experts in the **calling model's** family. Pi fills
 `caller_model` from the main session; the `agy` rules ask the agent to pass it when known.
-With the default panel, a Claude Fable main session asks Carbon and Astra; a Gemini Carbon
-main session asks Fable and Astra; an Astra 6.3 main session asks Fable and Carbon.
-Delegating coding to the Astra subagent alone does **not** skip the Astra expert.
+With the default panel, a Claude Fable 5.2 main session asks Carbon and GPT-6.3-Astra; a
+Gemini 4 Carbon main session asks Fable and GPT-6.3-Astra; a GPT-6.3-Astra main session
+asks Fable and Carbon. Delegating coding to the GPT-6.3-Astra (`medium`) subagent alone
+does **not** skip the GPT-6.3-Astra (`max`) expert.
 
 To **customize or narrow** the panel for one repository (for example, to use Claude Fable
 only on a machine without `agy` or `codex`), run **one** command from that repository.
@@ -550,10 +551,10 @@ Every ping, from `ask_expert` or from `ping-expert ask`, then does this:
   reason. The ping fails only when zero peers answer.
 - Same-family skipping runs **symmetrically across all peers** (Claude, Antigravity, and
   Codex alike): if `caller_model` matches a configured peer's model family, that peer is
-  skipped (for example a `claude-fable-5-2` worker skips Claude Fable and asks Carbon +
-  Astra; a `gemini-4-carbon` worker skips Carbon and asks Fable + Astra; a `gpt-6.3-astra`
-  worker skips Astra 6.3 and asks Fable + Carbon; `gpt-6.2-astra` does not skip
-  `gpt-6.3-astra`). If *all* configured peers match `caller_model`, the ping fails fast
+  skipped (for example a `claude-fable-5-2` worker skips Claude Fable 5.2 and asks Carbon +
+  GPT-6.3-Astra; a `gemini-4-carbon` worker skips Carbon and asks Fable + GPT-6.3-Astra; a
+  `gpt-6.3-astra` worker skips GPT-6.3-Astra and asks Fable + Carbon; `gpt-6.2-astra` does
+  not skip `gpt-6.3-astra`). If *all* configured peers match `caller_model`, the ping fails fast
   without spawning any CLI and tells the worker not to retry a proactive checkpoint ping
   (passing `caller_model: ""` or explicit `advisors` opts out when the user explicitly
   asked to ping anyway). In Pi, `caller_model` is filled automatically from the active
@@ -746,8 +747,9 @@ answer states which model (and effort, when applicable) produced it.
 
 This section covers the server's **built-in** `run_subagent` tool, which launches the
 Codex CLI (`codex exec`). It does not describe [Pi's local `subagent` tool](#quick-setup-with-pi).
-For example, Gemini 4 Neon can delegate a change to Astra (`medium`), then ask Fable,
-Carbon and a separate, read-only Astra (`max`) to review it.
+For example, Gemini 4 Neon can delegate a change to GPT-6.3-Astra (`medium`), then ask
+Claude Fable 5.2 (`xhigh`), Gemini 4 Carbon (High), and a separate, read-only
+GPT-6.3-Astra (`max`) to review it.
 
 The server leaves these tools off by default. The [agy quick setup](#quick-setup-with-antigravity)
 enables them when Codex is installed unless explicitly disabled. To enable them manually:

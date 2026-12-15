@@ -329,7 +329,7 @@ What `sync-pi-setup.mjs --apply` touches, skips, and backs up:
   - Retired official templates (`fable.md`, `mythos.md` from earlier versions): if a regular
     file matches an authoritative retired official SHA-256 from `pi/companion-drift.mjs`,
     copies and verifies it under `$AGENT_DIR/backups/ping-expert-setup-<timestamp>/agents/`
-    and removes it so only Astra (`codex`) remains as a managed coding subagent. Any
+    and removes it so only GPT-6.3-Astra (`codex`) remains as a managed coding subagent. Any
     customized or symlinked copy is left untouched with a warning.
 - **`$AGENT_DIR/models.json`**:
   - Inspects existing entries **first** using recursive key-sorted canonical JSON SHA-256
