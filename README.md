@@ -6,10 +6,10 @@ another's answer, and opinions come back in random order. Your main agent writes
 code itself or delegates it to a **subagent**, checks the result, weighs or overrules
 the experts' takes, and tells you what it decided in its own words.
 
-| Main session | Install | Upgrade | Who writes code when you delegate? |
+| Main session | Install | Update | Who writes code when you delegate? |
 |---|---|---|---|
-| Antigravity (`agy`) | [Install](#quick-setup-with-antigravity) | [Upgrade](#agy-cli-and-rules) | With Codex installed: `run_subagent` → Codex CLI → GPT-6.3-Astra (`medium`), sandboxed |
-| Pi (`pi`) | [Install](#quick-setup-with-pi) | [Upgrade](#pi-package-and-local-subagents) | With the optional companion setup: `subagent` → child Pi process → GPT-6.3-Astra (`medium`), unsandboxed |
+| Antigravity (`agy`) | [Install](#quick-setup-with-antigravity) | [Update](#agy-cli-and-rules) | With Codex installed: `run_subagent` → Codex CLI → GPT-6.3-Astra (`medium`), sandboxed |
+| Pi (`pi`) | [Install](#quick-setup-with-pi) | [Update](#pi-package-and-local-subagents) | With the optional companion setup: `subagent` → child Pi process → GPT-6.3-Astra (`medium`), unsandboxed |
 
 Both clients use the same `ping-expert` MCP server program for reviews. **By default,
 every review queries three read-only experts in parallel: Claude Fable 5.2 (`xhigh`),
@@ -88,7 +88,7 @@ but run separate copies of the server. Updates keep your advisor sessions and lo
 Coming from `ping-claude` 0.5.0 or earlier? [Migrate first](#migrating-from-ping-claude-050-or-earlier).
 
 > [!NOTE]
-> **Upgrading from an earlier `ping-expert` install with no panel configured?** The
+> **Updating from an earlier `ping-expert` install with no panel configured?** The
 > built-in default panel is now all three experts (`claude:claude-fable-5-2:xhigh`,
 > `agy:gemini-4-carbon-high`, `codex:gpt-6.3-astra:max`), which sends your uncommitted diff
 > to all three CLIs and uses each account's quota (including Codex fast mode; set
@@ -106,7 +106,7 @@ outside the `ping-expert` markers in `~/.gemini/GEMINI.md`.
 
 **Installed manually?** Update the CLI the same way you installed it:
 
-| Install method | Upgrade command |
+| Install method | Update command |
 |---|---|
 | `uv` | `uv tool install --force git+https://github.com/zihaofeng2001/ping-expert` |
 | `pipx` | `pipx install --force git+https://github.com/zihaofeng2001/ping-expert` |

@@ -65,7 +65,7 @@ Run `pi --version`, `python3 --version`, and check the three default expert CLIs
 (`claude:claude-fable-5-2:xhigh`, `agy:gemini-4-carbon-high`, `codex:gpt-6.3-astra:max`,
 respecting any custom `PING_EXPERT_*_BIN` if set):
 
-- **No `pi` (or Pi older than 1.9.0)**: stop. Tell the user to install or upgrade Pi
+- **No `pi` (or Pi older than 1.9.0)**: stop. Tell the user to install or update Pi
   (1.9.0+ with built-in MCP support), then run this setup again.
 - **No `python3` (or older than 3.9)**: stop. Tell the user Python 3.9+ is required.
 - **`claude` (`claude --version`)**: required for `claude:` experts. Note that Pi's
@@ -246,7 +246,7 @@ Record `PI_PKG_DIR` and `NODE_BIN` for Steps 8–10.
 Before adding missing model entries to `$AGENT_DIR/models.json`, check whether Pi's
 built-in catalog already provides them **only when the entry is absent from
 `$AGENT_DIR/models.json`** (an existing stale official entry in `models.json` is always
-upgraded in place regardless of `pi --list-models`, because `pi --list-models` includes
+updated in place regardless of `pi --list-models`, because `pi --list-models` includes
 entries loaded from `models.json`):
 
 - **`openai-codex/gpt-6.3-astra`**: if `$AGENT_DIR/models.json` does **not** already
@@ -293,7 +293,7 @@ Pass `--include-mythos` **only** if the user explicitly asked to register Claude
 (`anthropic/claude-mythos-5-2`) in `$AGENT_DIR/models.json` for **main Pi sessions**
 (Mythos requires approved Anthropic organization access; `--include-mythos` never installs
 a coding subagent). If `anthropic/claude-mythos-5-2` already exists in `models.json` as an
-unmodified outdated official entry, `sync-pi-setup.mjs` upgrades it in place even without
+unmodified outdated official entry, `sync-pi-setup.mjs` updates it in place even without
 `--include-mythos`.
 
 What `sync-pi-setup.mjs --apply` touches, skips, and backs up:
@@ -322,7 +322,7 @@ What `sync-pi-setup.mjs --apply` touches, skips, and backs up:
   - Matches current template SHA-256: leaves untouched (`up-to-date`).
   - Matches a known prior official template SHA-256 (from `pi/companion-drift.mjs` or
     `$AGENT_DIR/.ping-expert-pi-setup.json`): backs up the old file to
-    `$AGENT_DIR/backups/ping-expert-setup-<timestamp>/agents/` and upgrades it in place.
+    `$AGENT_DIR/backups/ping-expert-setup-<timestamp>/agents/` and updates it in place.
   - Differs from all official template hashes (customized or symlinked): leaves untouched
     and reports a warning (calling out deprecated historical models such as
     `openai-codex/gpt-6.2-astra`).
@@ -393,11 +393,11 @@ Run:
    `--include-mythos` ran in Step 8.)
    - **Surgical rollback rules** (never trigger rollback on general drift failures in
      `failures` alone):
-     - Only if Step 8 actually installed or upgraded `$AGENT_DIR/extensions/subagent` in
+     - Only if Step 8 actually installed or updated `$AGENT_DIR/extensions/subagent` in
        this run (`subagent.applied === true`) **and** `verify-pi-setup.mjs` reported
        non-empty `subagentErrors`, move `$AGENT_DIR/extensions/subagent` to
        `$AGENT_DIR/backups/ping-expert-setup-<timestamp>/subagent-failed` (and restore any
-       `subagent.backupPath` if upgrading a prior working copy) so Pi still starts cleanly,
+       `subagent.backupPath` if updating a prior working copy) so Pi still starts cleanly,
        and report the error. Never move an unmanaged or skipped `extensions/subagent`, and
        do **not** roll back if `node` itself was missing or unsupported (just report that
        the load check could not run).
@@ -432,7 +432,7 @@ Run:
 Then report to the user:
 
 - what was installed and where (`$AGENT_DIR`),
-- which files were created, upgraded, backed up, or skipped (and why, including any
+- which files were created, updated, backed up, or skipped (and why, including any
   `untested_base` note, customized `agents/*.md` / `models.json` files left untouched, or
   deprecated-model warnings from Step 8 / Step 10),
 - which peer advisor(s) are active, which of the three default expert CLIs (`claude`, `agy`
