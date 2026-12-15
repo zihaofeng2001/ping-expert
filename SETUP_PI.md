@@ -32,20 +32,51 @@ step and error in Step 10 rather than improvising another way.
     registration if explicitly requested,
   - Ponytail (`npm:@dietrichgebert/ponytail`) installed as a filtered package that
     loads **only** for Astra subagents (never for main Pi sessions),
+  - OpenAI long context (third-party `npm:pi-openai-long-context`, **requires Node 22.19+**;
+    review its source before use) configured with `{"autoEnable": true}` in
+    `$AGENT_DIR/openai-long-context.json` so GPT-5.6+ models on `openai-codex` (including
+    `gpt-6.3-astra`) use an **872k** context window (and **1.05M** on API-key `openai` in
+    main Pi sessions) in both main Pi sessions and Pi-local `openai-codex` subagents,
+  - OpenAI Codex compatibility (third-party `npm:pi-openai-codex-compat`, **requires Pi
+    1.10.0+ and Node 22.19+**; review its source before use — it runs in main sessions and
+    in unsandboxed `openai-codex` subagents) configured with
+    `{"speed": "fast", "autoCompactAtPercent": 90}` in `$AGENT_DIR/openai-codex-compat.json`
+    for Fast mode (`service_tier: "priority"`), Codex native remote compaction
+    (`remote_compaction_v2`), and Codex `apply_patch` / `exec_command` tools in both main
+    sessions (for `openai-codex` and Codex-served API-key `openai` models) and
+    `openai-codex` subagents,
   - Pi-local coding `subagent` worker: **`codex` on `openai-codex/gpt-6.3-astra:medium`**
     is the sole shipped coding subagent template. Claude Fable is a read-only expert
     advisor, not a shipped coding subagent (existing unmodified `agents/fable.md` or
     `agents/mythos.md` files from earlier versions are safely backed up and removed).
 
-  **Important differences in guarantees and runtime behavior:**
+  **Important differences in guarantees, costs, and runtime behavior:**
   - Unlike `ping-expert`'s read-only advisors and sandboxed Codex CLI subagent, Pi's local
     `codex` subagent is an **unsandboxed child `pi` process** with write and shell tools
-    (`read, bash, edit, write, grep, find, ls`).
+    (`read, bash, edit, write, grep, find, ls`, swapped to `apply_patch` and
+    `exec_command`/`write_stdin` when `pi-openai-codex-compat` is installed). Standalone
+    `image_gen.imagegen` stays disabled by default in coding subagents (unless overridden via
+    `PI_OPENAI_CODEX_COMPAT_IMAGE_GENERATION`), and custom `openai-codex` agents whose
+    explicit `tools:` list omits `write`/`apply_patch` keep `apply_patch` force-disabled
+    (so read-only and `edit`-only agents never gain file creation/deletion via
+    `apply_patch`).
   - Child subagents run with `--no-extensions --no-skills --no-mcp`, so any permission or
     sandbox extension loaded in the parent Pi session does **not** apply inside child
     subagents, and models supplied only by extension-registered providers cannot start in
     a child subagent unless explicitly re-enabled. (Built-in providers such as
     `anthropic`, `openai-codex`, and `google-ai-ultra` work normally.)
+  - **Quota & cost notice**: Enabling Fast mode (`service_tier: "priority"`, 2x rate/quota)
+    and long context (2x input and 1.5x output above 272k tokens, compacting at 90% ≈ 785k
+    on `openai-codex`) applies to both main Pi sessions and `openai-codex` subagents (up to
+    4 parallel workers). In **main Pi sessions**, both extensions also activate on supported
+    API-key `openai/*` models (up to 1.05M context and Fast `priority` billing at direct
+    API rates; Pi-local subagents exclude `openai/*`). Users can adjust or turn off either
+    setting at any time via `$AGENT_DIR/openai-codex-compat.json`, `/codex-settings`,
+    `$AGENT_DIR/openai-long-context.json`, or `/long-context`.
+  - **Upstream resume caveat (`pi-openai-codex-compat@0.0.44`)**: Resuming a main session
+    that already contains a native Codex compaction checkpoint can cause `model-policy` to
+    reject `/long-context`'s private-copy `setModel`, dropping that resumed session back to
+    272k. Fresh main sessions and `--no-session` subagents are unaffected.
 
 If the user did not ask for Part B, skip straight from Step 4 to **Part C (Step 10)**.
 
@@ -183,50 +214,144 @@ Whenever modifying an existing JSON file in this guide:
 
 ### 5. Install companion Pi packages
 
+First resolve `NODE_BIN` (preferring Pi's managed Node runtime so native addons share the
+exact same Node ABI that `pi` uses) and check Pi's version (`pi --version`):
+
+```bash
+PI_NODE="${XDG_DATA_HOME:-$HOME/.local/share}/pi-node/current/bin/node"
+NODE_BIN="$( [ -x "$PI_NODE" ] && printf '%s' "$PI_NODE" || command -v node )"
+```
+
 Check `$AGENT_DIR/settings.json` before each install; skip any package already present in
 `packages` (whether as a string, version-pinned string, or object `{ "source": ... }`) so
-existing pins and filters are preserved:
+existing pins and filters are preserved. Record which packages are newly installed in this
+run (for Step 10 rollback if one fails to load):
 
 ```bash
 PI_CODING_AGENT_DIR="$AGENT_DIR" pi install npm:@gotgenes/pi-anthropic-auth
 PI_CODING_AGENT_DIR="$AGENT_DIR" pi install npm:@dietrichgebert/ponytail
 ```
 
-### 6. Restrict Ponytail out of main sessions in `$AGENT_DIR/settings.json`
+Then check `"$NODE_BIN" -v` and `pi --version`:
 
-Run this **after** all `pi install` commands so no subsequent install alters `packages`.
+- If `"$NODE_BIN" -v` is **`22.19.0` or newer**, install `pi-openai-long-context` (works on
+  Pi `1.9.0+`):
 
-Inspect `packages` in `$AGENT_DIR/settings.json` with `python3` for entries whose source
-matches `npm:@dietrichgebert/ponytail` (with or without an `@<version>` suffix, in string
-or object form):
-
-- If a single object entry already exists with `"extensions": []` and `"skills": []`, make
-  no change (skip backup and write).
-- If the entry is a string, replace it in place with:
-
-  ```json
-  {
-    "source": "<preserved source string>",
-    "extensions": [],
-    "skills": []
-  }
+  ```bash
+  PI_CODING_AGENT_DIR="$AGENT_DIR" pi install npm:pi-openai-long-context
   ```
 
-- If the entry is already an object, preserve its existing keys and add only any missing
-  `"extensions": []` or `"skills": []` keys. If the user explicitly customized a non-empty
-  `extensions` or `skills` filter on that object, keep their filter and warn in Step 10
-  that Ponytail may still load outside Astra subagents.
-- Remove any duplicate Ponytail entries.
-- Keep every other key and every other package untouched, back up before writing, and
-  validate JSON afterwards.
+- If **both** `pi --version` is **`1.10.0` or newer** and `"$NODE_BIN" -v` is **`22.19.0` or
+  newer**, install `pi-openai-codex-compat` **after** `pi-openai-long-context` (and record
+  `CODEX_COMPAT_EXPECTED=1` for Step 10):
+
+  ```bash
+  PI_CODING_AGENT_DIR="$AGENT_DIR" pi install npm:pi-openai-codex-compat
+  ```
+
+  *(If `npm` prints an `install-scripts` notice for `node-pty`, `tree-sitter`, or
+  `tree-sitter-bash`, that is expected — `pi-openai-codex-compat` loads cleanly without
+  approving build scripts.)*
+
+- If Pi is older than `1.10.0` (for example `1.9.x`) or Node is older than `22.19.0`,
+  **do not** install `pi-openai-codex-compat` (it refuses to load on Pi `< 1.10.0`; and
+  skip `pi-openai-long-context` too if Node is `< 22.19.0`). Continue with the rest of Part
+  B and report in Step 10 that the user should update Pi to `1.10.0+` (`pi update`) and/or
+  Node to `22.19.0+`, then re-run Part B to enable Codex Fast mode, native remote
+  compaction, and 872k long context.
+
+### 6. Configure `settings.json`, `openai-long-context.json`, and `openai-codex-compat.json`
+
+Run this **after** all `pi install` commands so no subsequent install alters `packages`.
+Follow the JSON backup, merge, and validation rules from Step 4 for every file below.
+
+#### 6a. Filter Ponytail and verify package order & compaction in `$AGENT_DIR/settings.json`
+
+Inspect `$AGENT_DIR/settings.json` with `python3`:
+
+1. **Restrict Ponytail out of main sessions**: inspect `packages` for entries whose source
+   matches `npm:@dietrichgebert/ponytail` (with or without an `@<version>` suffix, in string
+   or object form):
+   - If a single object entry already exists with `"extensions": []` and `"skills": []`, make
+     no Ponytail change.
+   - If the entry is a string, replace it in place with:
+
+     ```json
+     {
+       "source": "<preserved source string>",
+       "extensions": [],
+       "skills": []
+     }
+     ```
+
+   - If the entry is already an object, preserve its existing keys and add only any missing
+     `"extensions": []` or `"skills": []` keys. If the user explicitly customized a non-empty
+     `extensions` or `skills` filter on that object, keep their filter and warn in Step 10
+     that Ponytail may still load outside Astra subagents.
+   - Remove any duplicate Ponytail entries.
+2. **Keep `pi-openai-long-context` before `pi-openai-codex-compat`**: if both
+   `npm:pi-openai-long-context` and `npm:pi-openai-codex-compat` (with or without version
+   pins, in string or object form) appear in `packages` and `pi-openai-codex-compat` comes
+   first, move the `pi-openai-long-context` entry right before `pi-openai-codex-compat`
+   while preserving both entries' exact string/object forms. Do **not** filter either
+   package out of main sessions.
+3. **Check `compaction.enabled` (do not silently flip an explicit `false`)**: Pi enables
+   auto-compaction by default when `compaction.enabled` is omitted. If `compaction.enabled`
+   is omitted or `true`, leave `compaction` untouched. If `compaction.enabled` is
+   explicitly `false` in `$AGENT_DIR/settings.json` (or in a project `.pi/settings.json`),
+   leave it untouched (unless the user explicitly asked to enable auto-compaction) and warn
+   in Step 10 that `pi-openai-codex-compat`'s `autoCompactAtPercent` and automatic native
+   compaction require `compaction.enabled` to be `true` (or omitted).
+4. Keep every other key and every other package untouched; skip backup and write if nothing
+   changed.
 
 This keeps `@dietrichgebert/ponytail` managed by `pi update --extensions` while preventing
-both its extension and its 6 skills from loading in main Pi sessions or non-Astra subagents.
+both its extension and its 6 skills from loading in main Pi sessions or non-Astra subagents,
+and ensures `pi-openai-long-context` initializes its 872k window before
+`pi-openai-codex-compat`'s compaction hooks register.
+
+#### 6b. Configure `$AGENT_DIR/openai-long-context.json` (missing-key merge)
+
+Merge missing defaults into `$AGENT_DIR/openai-long-context.json`:
+
+```json
+{
+  "autoEnable": true
+}
+```
+
+- If the file does not exist, create it with `{"autoEnable": true}`.
+- If the file already exists, parse it (if malformed JSON, stop modifying it and report the
+  error in Step 10), preserve all existing keys, and add `"autoEnable": true` **only if the
+  `"autoEnable"` key is absent**. If the user explicitly set `"autoEnable": false`, keep it
+  and note that preserved override in Step 10.
+- `{"autoEnable": true}` enables the 872k `openai-codex` context window in both main Pi
+  sessions and Pi's bundled `subagent` children (unless `PI_SUBAGENT_CHILD=1` is set
+  externally, in which case `pi-openai-long-context` reads `autoEnableSubagents`).
+
+#### 6c. Configure `$AGENT_DIR/openai-codex-compat.json` (missing-key merge, Pi 1.10.0+ only)
+
+When `pi-openai-codex-compat` is installed, merge missing defaults into
+`$AGENT_DIR/openai-codex-compat.json`:
+
+```json
+{
+  "speed": "fast",
+  "autoCompactAtPercent": 90
+}
+```
+
+- If the file does not exist, create it with those two keys.
+- If the file already exists, parse it (if malformed JSON, stop modifying it and report the
+  error in Step 10), preserve all existing keys, and add only any missing `"speed"` or
+  `"autoCompactAtPercent"` key. Never overwrite an existing user `"speed"`, `"speedByModel"`,
+  or `"autoCompactAtPercent"` preference; note any preserved non-default override in Step 10.
 
 ### 7. Locate `PI_PKG_DIR` and `NODE_BIN`, and check built-in models
 
-First locate a Node binary (`NODE_BIN`): prefer `command -v node`, falling back to Pi's
-bundled runtime `${XDG_DATA_HOME:-$HOME/.local/share}/pi-node/current/bin/node`.
+Reuse `NODE_BIN` from Step 5 (or resolve it here if running Step 7 standalone — prefer Pi's
+managed runtime `${XDG_DATA_HOME:-$HOME/.local/share}/pi-node/current/bin/node` when
+executable so native addons match Pi's Node ABI, falling back to `command -v node`).
 
 Locate Pi's `@earendil-works/pi-coding-agent` package directory (`PI_PKG_DIR`) and its
 bundled `examples/extensions/subagent` directory (try in order):
@@ -249,16 +374,20 @@ built-in catalog already provides them **only when the entry is absent from
 updated in place regardless of `pi --list-models`, because `pi --list-models` includes
 entries loaded from `models.json`):
 
-- **`openai-codex/gpt-6.3-astra`**: if `$AGENT_DIR/models.json` does **not** already
-  contain `"id": "gpt-6.3-astra"` under `providers["openai-codex"].models`, run:
+- **`openai-codex/gpt-6.3-astra`**: Pi `1.10.0+` ships `openai-codex/gpt-6.3-astra`
+  built-in (identical to `docs/pi-setup/models.astra63.json`, `contextWindow: 272000`). If
+  `$AGENT_DIR/models.json` does **not** already contain `"id": "gpt-6.3-astra"` under
+  `providers["openai-codex"].models`, check whether Pi `1.10.0+` is installed or whether
+  Pi's catalog already lists it:
 
   ```bash
   PI_CODING_AGENT_DIR="$AGENT_DIR" pi auth check --provider openai-codex
   ```
 
-  If auth exits `0` (`ready`) and
-  `PI_CODING_AGENT_DIR="$AGENT_DIR" pi --list-models openai-codex` already lists
-  `gpt-6.3-astra`, record `--skip-astra-model` for Step 8.
+  If `pi --version` is `>= 1.10.0` (verify `gpt-6.3-astra` in
+  `$PI_PKG_DIR/../pi-ai/dist/providers/data/openai-codex.json`), **or** if auth exits `0`
+  (`ready`) and `PI_CODING_AGENT_DIR="$AGENT_DIR" pi --list-models openai-codex` already
+  lists `gpt-6.3-astra`, record `--skip-astra-model` for Step 8.
 - **`anthropic/claude-mythos-5-2` (opt-in only — only if the user explicitly asked for Claude Mythos)**:
   if `$AGENT_DIR/models.json` does **not** already contain `"id": "claude-mythos-5-2"`
   under `providers["anthropic"].models`, run:
@@ -310,11 +439,14 @@ What `sync-pi-setup.mjs --apply` touches, skips, and backs up:
     `git apply --check` with `GIT_CEILING_DIRECTORIES` isolated, verifies `index.ts`
     references `subagent-companion`, records `upstream_files` and `installed_files` in
     `.managed-by-ping-expert-setup` (setting `untested_base: true` if upstream `index.ts`
-    or `agents.ts` differs from the tested Pi 1.9.0 base), backs up any prior managed copy
-    to `$AGENT_DIR/backups/ping-expert-setup-<timestamp>/subagent`, and swaps the staged
-    directory into place safely (including across filesystems such as `/tmp` -> NFS `$HOME`).
-    If `git apply` fails, it leaves `$AGENT_DIR/extensions/subagent` untouched; do **not**
-    improvise a manual merge.
+    or `agents.ts` differs from the tested Pi 1.9.0 / 1.10.0 base), backs up any prior
+    managed copy to `$AGENT_DIR/backups/ping-expert-setup-<timestamp>/subagent`, and swaps
+    the staged directory into place safely (including across filesystems such as `/tmp` ->
+    NFS `$HOME`). If `git apply` fails, it leaves `$AGENT_DIR/extensions/subagent`
+    untouched; do **not** improvise a manual merge.
+  - `sync-pi-setup.mjs` only manages `extensions/subagent/`, `agents/*.md`, and
+    `models.json`; it never modifies `settings.json`, `openai-long-context.json`, or
+    `openai-codex-compat.json`.
 - **`$AGENT_DIR/agents/codex.md`** (the sole Pi-local coding subagent, on
   `openai-codex/gpt-6.3-astra:medium`) and retired official templates (`fable.md`,
   `mythos.md`):
@@ -372,25 +504,28 @@ Run:
    PI_CODING_AGENT_DIR="$AGENT_DIR" pi list
    ```
 
-   Confirm `ping-expert` is listed; if Part B ran, confirm `@gotgenes/pi-anthropic-auth`
-   and `@dietrichgebert/ponytail (filtered)` are listed.
+   Confirm `ping-expert` is listed; if Part B ran, confirm `@gotgenes/pi-anthropic-auth`,
+   `@dietrichgebert/ponytail (filtered)`, `pi-openai-long-context`, and (on Pi 1.10.0+)
+   `pi-openai-codex-compat` are listed.
 
 2. Non-interactive extension, skill, `models.json`, and companion drift check (no LLM call):
-   If Part B was skipped, locate `NODE_BIN` (`command -v node` or
-   `${XDG_DATA_HOME:-$HOME/.local/share}/pi-node/current/bin/node`) and `PI_PKG_DIR`
-   using the lookup in Step 7. If both `$NODE_BIN` and `$PI_PKG_DIR/dist/index.js` exist,
-   run `$REPO_DIR/docs/pi-setup/verify-pi-setup.mjs`:
+   If Part B was skipped, locate `NODE_BIN` (preferring
+   `${XDG_DATA_HOME:-$HOME/.local/share}/pi-node/current/bin/node`, falling back to
+   `command -v node`) and `PI_PKG_DIR` using the lookup in Step 7. If both `$NODE_BIN` and
+   `$PI_PKG_DIR/dist/index.js` exist, run `$REPO_DIR/docs/pi-setup/verify-pi-setup.mjs`:
 
    ```bash
    "$NODE_BIN" "$REPO_DIR/docs/pi-setup/verify-pi-setup.mjs" \
      --pi-package "$PI_PKG_DIR" \
      --agent-dir "$AGENT_DIR" \
      [--expect-companion] \
+     [--expect-codex-compat] \
      [--expect-mythos]
    ```
 
-   (Pass `--expect-companion` if Part B ran, and `--expect-mythos` only if
-   `--include-mythos` ran in Step 8.)
+   (Pass `--expect-companion` if Part B ran, `--expect-codex-compat` if Step 5 installed or
+   confirmed both `pi-openai-long-context` and `pi-openai-codex-compat` on Pi `>= 1.10.0`,
+   and `--expect-mythos` only if `--include-mythos` ran in Step 8.)
    - **Surgical rollback rules** (never trigger rollback on general drift failures in
      `failures` alone):
      - Only if Step 8 actually installed or updated `$AGENT_DIR/extensions/subagent` in
@@ -401,14 +536,21 @@ Run:
        and report the error. Never move an unmanaged or skipped `extensions/subagent`, and
        do **not** roll back if `node` itself was missing or unsupported (just report that
        the load check could not run).
+     - Only if Step 5 **newly installed** `npm:pi-openai-long-context` or
+       `npm:pi-openai-codex-compat` in this run **and** `verify-pi-setup.mjs` reported
+       non-empty `codexCompatErrors` for that package, remove the failing newly installed
+       package with `PI_CODING_AGENT_DIR="$AGENT_DIR" pi remove npm:<pkg>` so Pi starts
+       cleanly, and report the error.
      - Only if Step 8 modified or created `$AGENT_DIR/models.json` in this run
        (`models.applied === true`) **and** `verify-pi-setup.mjs` reports `modelsError`,
        `hasAstra63: false`, `hasOtherCodexModel: false`, or (when `--expect-mythos` ran)
        `hasMythos: false` / `hasFable: false`, restore `models.backupPath` (or remove the
        newly created `$AGENT_DIR/models.json` if there was no prior file) and report the
        error.
-   - Review both `failures` and `warnings` (including customized agent/model warnings and
-     any deprecated-model warning such as `openai-codex/gpt-6.2-astra`) and report them.
+   - Review `resolvedCodexChild`, `codexCompanionConfigs`, `failures`, and `warnings`
+     (including customized agent/model warnings, preserved Codex config overrides,
+     `compaction.enabled === false`, and any deprecated-model warning such as
+     `openai-codex/gpt-6.2-astra`) and report them.
 
 3. `ping-expert` CLI sanity check:
 
@@ -438,7 +580,10 @@ Then report to the user:
 - which peer advisor(s) are active, which of the three default expert CLIs (`claude`, `agy`
   with `gemini-4-carbon-high`, `codex`) are ready or missing (and how to install/sign in to
   missing CLIs or narrow the panel with `set-advisors` / `PING_EXPERT_ADVISORS`, plus any
-  legacy setting pinning the panel), and whether the Part B companion stack is enabled,
+  legacy setting pinning the panel), and whether the Part B companion stack is enabled
+  (including whether Codex Fast mode, native remote compaction, `compaction.enabled`, and
+  872k long context are active, preserved with custom user overrides, or skipped because Pi
+  is older than `1.10.0` or Node is older than `22.19.0`),
 - any `mcp.json` or `PING_EXPERT_SUBAGENTS` conflict found,
 - exact login commands for any provider whose `pi auth check` was not `ready` (for example
   `pi auth login anthropic`, `pi auth login openai-codex`, or `pi auth login google-ai-ultra`),

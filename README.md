@@ -70,10 +70,20 @@ changed, and any `pi auth login` commands I still need to run.
 
 [Part B of SETUP_PI.md](SETUP_PI.md#part-b--optional-companion-stack) adds the sole
 Pi-local coding subagent, **`codex` (GPT-6.3-Astra `medium`)**, with Ponytail loaded only
-for Astra subagents. It also installs third-party Claude OAuth for using Claude in your
-**main Pi session** (plus opt-in `claude-mythos-5-2` `models.json` registration if you
-ask for Claude Mythos in that prompt — never as a coding subagent). For the GPT-6.3-Astra
-subagent, sign in through Pi with `pi auth login openai-codex` if needed.
+for Astra subagents. On Node 22.19+, it also installs third-party
+`pi-openai-long-context` (**872k** `openai-codex` context / **1.05M** API-key `openai`
+context via `openai-long-context.json`), and on Pi 1.10.0+ (Node 22.19+) adds third-party
+`pi-openai-codex-compat` (**Fast** mode `service_tier: "priority"`, Codex native remote
+compaction at 90%, and Codex `apply_patch` / `exec_command` tools via
+`openai-codex-compat.json`) for both main Pi sessions and Pi-local `openai-codex`
+subagents (note: Fast mode uses 2x rate/quota and requests above 272k tokens use
+long-context rates across up to 4 parallel subagents, and in main sessions both also apply
+to supported API-key `openai/*` models at direct API billing; both remain configurable or
+toggleable with `/codex-settings` and `/long-context`). It also installs third-party Claude
+OAuth for using Claude in your **main Pi session** (plus opt-in `claude-mythos-5-2`
+`models.json` registration if you ask for Claude Mythos in that prompt — never as a coding
+subagent). For the GPT-6.3-Astra subagent, sign in through Pi with
+`pi auth login openai-codex` if needed.
 
 This local `codex` subagent has **unsandboxed file and shell access**. Keep
 `PING_EXPERT_SUBAGENTS=off` (the Pi default). This turns off the server's built-in Codex
@@ -132,8 +142,12 @@ Check `pi list` for the installed source; a pinned tag or commit stays pinned.
 local `extensions/subagent/`, `agents/*.md` or `models.json`. If Pi reports outdated or
 retired managed files (including earlier unmodified `agents/fable.md` or
 `agents/mythos.md`), run the exact `sync-pi-setup.mjs --upgrade-only --apply` command it
-prints, then restart Pi. The sync backs up retired official files before removing them
-and skips customizations. See [SETUP_PI.md](SETUP_PI.md) for details.
+prints, then restart Pi. The sync backs up retired official files before removing them,
+skips customizations, and never writes preference files (`settings.json`,
+`openai-long-context.json`, `openai-codex-compat.json`). Existing Part B users upgrading
+from an earlier setup who want the new Codex Fast, native compaction, and 872k long-context
+defaults should also run `pi update` (to `1.10.0+`) and re-run Part B of
+[SETUP_PI.md](SETUP_PI.md).
 
 ## Use it
 
@@ -235,7 +249,8 @@ sections below, "worker" refers to your main agent session calling `ping-expert`
     for read-only Codex experts, 0.172.0 for built-in `run_subagent`) for `codex:` experts
     and built-in coding subagents.
 - For the Pi package extension only: Pi with built-in MCP support (`pi` on your `PATH`;
-  1.9.0 is the version tested) and `python3` on your `PATH`.
+  1.9.0+ for core reviews, 1.10.0+ and Node 22.19+ for the full Part B Codex companion
+  stack; 1.10.0 is the version tested) and `python3` on your `PATH`.
 - macOS or Linux. Windows is untested; it has no `flock`, so only pings from the same
   agent session are serialized there.
 
@@ -428,7 +443,8 @@ Code.
 | Client | Result |
 |---|---|
 | Antigravity CLI with Gemini 4 Neon | Full workflow with a real Claude Fable advisor. Also waited 130 s on one tool call without a timeout. |
-| Pi 1.9.0 with Pi package extension | Loaded with `pi -e .` against fake advisor CLIs: waited 62 s (> Pi's 60 s default MCP timeout) and returned both opinions, auto-injected `caller_model` and skipped the same-family second advisor under `gemini-4-carbon`, and honored an `mcp.json` `enabled: false` override. |
+| Pi 1.9.0 with Pi package extension | Loaded with `pi -e .` against fake advisor CLIs: waited 62 s (> Pi's 60 s default MCP timeout) and returned both opinions, auto-injected `caller_model` and skipped the same-family second advisor under `gemini-4-carbon`, and honored an `mcp.json` `enabled: false` override. Also verified `subagent-1.9.0.patch` + `pi-openai-long-context` load cleanly on Pi 1.9.0 with `pi-openai-codex-compat` skipped. |
+| Pi 1.10.0 with Part B Codex companion stack (`pi-openai-long-context` 0.8.0 + `pi-openai-codex-compat` 0.0.44 + Ponytail 5.4.0) | `verify-pi-setup.mjs --expect-companion --expect-codex-compat` passed with zero failures. Live headless Astra child (`openai-codex/gpt-6.3-astra:medium`, `--no-session --no-extensions -e ...`) verified `contextWindow: 872000`, outgoing `service_tier: "priority"`, `reasoning.effort: "medium"`, `ponytail` prompt section, active tools `read, grep, find, ls, apply_patch, exec_command, write_stdin` (no `image_gen.imagegen`), real `exec_command` + `apply_patch` execution, valid JSONL stdout, and clean exit. Separate probes confirmed a `read, grep, find, ls` child stayed read-only with no `apply_patch`/`exec_command` leakage, and main sessions kept `subagent` active on both Neon (1M) and Astra (872k) without loading Ponytail. |
 | Claude Code 2.1.332 | Tool call works. |
 | Pings without asking, Antigravity CLI with Gemini 4 Neon | One run: given a task that deletes files, with no mention of Claude, Neon pinged before it edited anything, changed its plan on the points Claude raised, and reported the exchange in its own words. |
 | Gemini CLI, Codex | Not tested yet. The commands above follow each CLI's `mcp add` help. |

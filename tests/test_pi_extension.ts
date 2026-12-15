@@ -34,15 +34,21 @@ import {
 	splitModelSpec,
 } from "../pi/companion-drift.mjs";
 import {
+	CODEX_COMPAT_MIN_PI_VERSION,
+	expandCodexCompatTools,
 	isAnthropicModel,
 	isAstraModel,
+	isOpenAICodexModel,
+	isPiVersionAtLeast,
 	registerSubagentPromptSection,
 	resolveChildExtensions,
 	resolvePackageExtensionEntries,
 } from "../docs/pi-setup/subagent-companion.ts";
 import { parseArgs as parseSyncArgs, runSync } from "../docs/pi-setup/sync-pi-setup.mjs";
 import {
+	evaluateCodexCompanionChecks,
 	evaluateCompanionDriftChecks,
+	inspectCodexCompanionConfigs,
 	parseArgs as parseVerifyArgs,
 	resolveModelInRuntime,
 } from "../docs/pi-setup/verify-pi-setup.mjs";
@@ -383,7 +389,7 @@ describe("buildPromptSection & extension lifecycle", () => {
 });
 
 describe("docs/pi-setup companion helpers & assets", () => {
-	it("matches Anthropic and Astra model specs across provider prefixes and thinking suffixes", () => {
+	it("matches Anthropic, Astra, and OpenAI Codex model specs while rejecting foreign providers", () => {
 		assert.equal(isAnthropicModel("anthropic/claude-fable-5-2:xhigh"), true);
 		assert.equal(isAnthropicModel("anthropic/claude-mythos-5-2:xhigh"), true);
 		assert.equal(isAnthropicModel("claude-sonnet-5-5"), true);
@@ -391,35 +397,223 @@ describe("docs/pi-setup companion helpers & assets", () => {
 
 		assert.equal(isAstraModel("openai-codex/gpt-6.3-astra:medium"), true);
 		assert.equal(isAstraModel("openai-codex/gpt-6.2-astra:medium"), true);
+		assert.equal(isAstraModel("openai/gpt-6.3-astra:medium"), true);
 		assert.equal(isAstraModel("gpt-6.3-astra:high"), true);
 		assert.equal(isAstraModel("openai-codex/gpt-6.2-sol:medium"), false);
 		assert.equal(isAstraModel("anthropic/claude-fable-5-2:xhigh"), false);
+		assert.equal(isAstraModel("openrouter/openai/gpt-6.3-astra"), false);
+
+		assert.equal(isOpenAICodexModel("openai-codex/gpt-6.3-astra:medium"), true);
+		assert.equal(isOpenAICodexModel("openai-codex/gpt-6.2-sol:medium"), true);
+		assert.equal(isOpenAICodexModel("gpt-6.3-astra:high"), true);
+		assert.equal(isOpenAICodexModel("openai/gpt-6.3-astra:medium"), false);
+		assert.equal(isOpenAICodexModel("openrouter/openai/gpt-6.3-astra"), false);
+		assert.equal(isOpenAICodexModel("openai-codex/"), false);
+		assert.equal(isOpenAICodexModel("anthropic/claude-fable-5-2:xhigh"), false);
+
+		assert.equal(isPiVersionAtLeast("1.10.0", CODEX_COMPAT_MIN_PI_VERSION), true);
+		assert.equal(isPiVersionAtLeast("1.10.1-rc.1", CODEX_COMPAT_MIN_PI_VERSION), true);
+		assert.equal(isPiVersionAtLeast("2.0.0", CODEX_COMPAT_MIN_PI_VERSION), true);
+		assert.equal(isPiVersionAtLeast("1.9.9", CODEX_COMPAT_MIN_PI_VERSION), false);
+		assert.equal(isPiVersionAtLeast("1.10.0-alpha.1", CODEX_COMPAT_MIN_PI_VERSION), false);
+		assert.equal(isPiVersionAtLeast(undefined, CODEX_COMPAT_MIN_PI_VERSION), false);
+
+		assert.deepEqual(expandCodexCompatTools(["read", "bash", "edit", "write", "grep", "find", "ls"]), [
+			"read",
+			"bash",
+			"edit",
+			"write",
+			"grep",
+			"find",
+			"ls",
+			"apply_patch",
+			"exec_command",
+			"write_stdin",
+			"shell_command",
+		]);
+		assert.deepEqual(expandCodexCompatTools(["read", "edit"]), ["read", "edit"]);
+		assert.deepEqual(expandCodexCompatTools(["read", "bash"]), [
+			"read",
+			"bash",
+			"exec_command",
+			"write_stdin",
+			"shell_command",
+		]);
+		assert.deepEqual(expandCodexCompatTools(["read", "apply_patch"]), ["read", "apply_patch"]);
+		assert.deepEqual(expandCodexCompatTools(["read", "grep", "find", "ls"]), ["read", "grep", "find", "ls"]);
+		assert.equal(expandCodexCompatTools(undefined), undefined);
 	});
 
-	it("resolves explicit pi.extensions entry files and isolates ponytail to Astra subagents", () => {
+	it("resolves child extensions in order, expands Codex tools safely, and gates compat on Pi >= 1.10.0", () => {
 		const dir = makeTempDir();
 		try {
 			const anthPkg = path.join(dir, "npm", "node_modules", "@gotgenes", "pi-anthropic-auth");
 			const ponyPkg = path.join(dir, "npm", "node_modules", "@dietrichgebert", "ponytail");
+			const longCtxPkg = path.join(dir, "npm", "node_modules", "pi-openai-long-context");
+			const compatPkg = path.join(dir, "npm", "node_modules", "pi-openai-codex-compat");
 			fs.mkdirSync(path.join(anthPkg, "src"), { recursive: true });
 			fs.mkdirSync(path.join(ponyPkg, "pi-extension"), { recursive: true });
+			fs.mkdirSync(longCtxPkg, { recursive: true });
+			fs.mkdirSync(path.join(compatPkg, "extensions"), { recursive: true });
 			const anthEntry = path.join(anthPkg, "src", "index.ts");
 			const ponyEntry = path.join(ponyPkg, "pi-extension", "index.js");
+			const longCtxEntry = path.join(longCtxPkg, "index.ts");
+			const compatEntry = path.join(compatPkg, "extensions", "index.ts");
 			fs.writeFileSync(anthEntry, "export default function() {}\n");
 			fs.writeFileSync(ponyEntry, "export default function() {}\n");
+			fs.writeFileSync(longCtxEntry, "export default function() {}\n");
+			fs.writeFileSync(compatEntry, "export default function() {}\n");
 			fs.writeFileSync(path.join(anthPkg, "package.json"), JSON.stringify({ pi: { extensions: ["./src/index.ts"] } }));
 			fs.writeFileSync(
 				path.join(ponyPkg, "package.json"),
 				JSON.stringify({ pi: { extensions: ["./pi-extension/index.js"], skills: ["./skills"] } }),
 			);
+			fs.writeFileSync(path.join(longCtxPkg, "package.json"), JSON.stringify({ pi: { extensions: ["./index.ts"] } }));
+			fs.writeFileSync(
+				path.join(compatPkg, "package.json"),
+				JSON.stringify({ pi: { extensions: ["./extensions/index.ts"] } }),
+			);
 
 			assert.deepEqual(resolvePackageExtensionEntries(ponyPkg), [ponyEntry]);
 
-			const astra = resolveChildExtensions("openai-codex/gpt-6.3-astra:medium", { agentDir: dir, processEnv: {} });
-			assert.deepEqual(astra.args, ["-e", ponyEntry]);
-			assert.equal(astra.env?.PONYTAIL_DEFAULT_MODE, "full");
-			assert.equal(astra.env?.PONYTAIL_QUIET_STARTUP, "1");
-			assert.equal(astra.env?.PONYTAIL_HIDE_STATUS, "1");
+			// Astra on Pi 1.10.0: long-context -> codex-compat -> ponytail, tools expanded, imagegen off
+			const astra110 = resolveChildExtensions("openai-codex/gpt-6.3-astra:medium", {
+				agentDir: dir,
+				processEnv: {},
+				piVersion: "1.10.0",
+				tools: ["read", "bash", "edit", "write", "grep", "find", "ls"],
+			});
+			assert.deepEqual(astra110.args, ["-e", longCtxEntry, "-e", compatEntry, "-e", ponyEntry]);
+			assert.deepEqual(astra110.tools, [
+				"read",
+				"bash",
+				"edit",
+				"write",
+				"grep",
+				"find",
+				"ls",
+				"apply_patch",
+				"exec_command",
+				"write_stdin",
+				"shell_command",
+			]);
+			assert.equal(astra110.env?.PONYTAIL_DEFAULT_MODE, "full");
+			assert.equal(astra110.env?.PONYTAIL_QUIET_STARTUP, "1");
+			assert.equal(astra110.env?.PONYTAIL_HIDE_STATUS, "1");
+			assert.equal(astra110.env?.PI_OPENAI_CODEX_COMPAT_IMAGE_GENERATION, "false");
+			assert.equal(astra110.env?.PI_OPENAI_CODEX_COMPAT_APPLY_PATCH, undefined);
+			assert.equal(astra110.env?.PI_OPENAI_CODEX_COMPAT_SPEED, undefined);
+
+			// Astra on Pi 1.9.0 and omitted piVersion: both fail closed (skip pi-openai-codex-compat), still load long-context + ponytail
+			for (const ver of ["1.9.0", undefined]) {
+				const astraOld = resolveChildExtensions("openai-codex/gpt-6.3-astra:medium", {
+					agentDir: dir,
+					processEnv: {},
+					piVersion: ver,
+					tools: ["read", "bash", "edit", "write", "grep", "find", "ls"],
+				});
+				assert.deepEqual(astraOld.args, ["-e", longCtxEntry, "-e", ponyEntry]);
+				assert.equal(astraOld.tools, undefined);
+				assert.equal(astraOld.env?.PI_OPENAI_CODEX_COMPAT_IMAGE_GENERATION, undefined);
+			}
+
+			// Custom read-only Astra agent: keeps read-only tools and forces apply_patch off even if inherited env set it true
+			const readOnlyAstra = resolveChildExtensions("openai-codex/gpt-6.3-astra:high", {
+				agentDir: dir,
+				processEnv: { PI_OPENAI_CODEX_COMPAT_APPLY_PATCH: "true" },
+				piVersion: "1.10.0",
+				tools: ["read", "grep", "find", "ls"],
+			});
+			assert.deepEqual(readOnlyAstra.tools, ["read", "grep", "find", "ls"]);
+			assert.equal(readOnlyAstra.env?.PI_OPENAI_CODEX_COMPAT_APPLY_PATCH, "false");
+			assert.equal(readOnlyAstra.env?.PI_OPENAI_CODEX_COMPAT_IMAGE_GENERATION, "false");
+
+			// Shell-only and edit-only agents: never escalate to apply_patch (can create/delete files)
+			const shellOnly = resolveChildExtensions("openai-codex/gpt-6.3-astra:medium", {
+				agentDir: dir,
+				processEnv: {},
+				piVersion: "1.10.0",
+				tools: ["read", "bash"],
+			});
+			assert.deepEqual(shellOnly.tools, ["read", "bash", "exec_command", "write_stdin", "shell_command"]);
+			assert.equal(shellOnly.env?.PI_OPENAI_CODEX_COMPAT_APPLY_PATCH, "false");
+
+			const editOnly = resolveChildExtensions("openai-codex/gpt-6.3-astra:medium", {
+				agentDir: dir,
+				processEnv: {},
+				piVersion: "1.10.0",
+				tools: ["read", "edit"],
+			});
+			assert.deepEqual(editOnly.tools, ["read", "edit"]);
+			assert.equal(editOnly.env?.PI_OPENAI_CODEX_COMPAT_APPLY_PATCH, "false");
+
+			// Explicit apply_patch in frontmatter tools: honored without force-disabling
+			const explicitPatch = resolveChildExtensions("openai-codex/gpt-6.3-astra:medium", {
+				agentDir: dir,
+				processEnv: {},
+				piVersion: "1.10.0",
+				tools: ["read", "apply_patch"],
+			});
+			assert.deepEqual(explicitPatch.tools, ["read", "apply_patch"]);
+			assert.equal(explicitPatch.env?.PI_OPENAI_CODEX_COMPAT_APPLY_PATCH, undefined);
+
+			// Omitted tools (undefined) on openai-codex agent: tools stays undefined, imagegen off, apply_patch left to config
+			const defaultToolsAstra = resolveChildExtensions("openai-codex/gpt-6.3-astra:medium", {
+				agentDir: dir,
+				processEnv: {},
+				piVersion: "1.10.0",
+			});
+			assert.equal(defaultToolsAstra.tools, undefined);
+			assert.equal(defaultToolsAstra.env?.PI_OPENAI_CODEX_COMPAT_IMAGE_GENERATION, "false");
+			assert.equal(defaultToolsAstra.env?.PI_OPENAI_CODEX_COMPAT_APPLY_PATCH, undefined);
+
+			// Non-Astra openai-codex model: gets long-context + codex-compat, NO ponytail
+			const sol = resolveChildExtensions("openai-codex/gpt-6.2-sol:medium", {
+				agentDir: dir,
+				processEnv: {},
+				piVersion: "1.10.0",
+			});
+			assert.deepEqual(sol.args, ["-e", longCtxEntry, "-e", compatEntry]);
+			assert.equal(sol.env?.PONYTAIL_DEFAULT_MODE, undefined);
+			assert.equal(sol.env?.PI_OPENAI_CODEX_COMPAT_IMAGE_GENERATION, "false");
+
+			// API-key openai/* Astra keeps Ponytail without attaching Codex compat/long-context; foreign router attaches nothing
+			const apiAstra = resolveChildExtensions("openai/gpt-6.3-astra:medium", {
+				agentDir: dir,
+				processEnv: {},
+				piVersion: "1.10.0",
+			});
+			assert.deepEqual(apiAstra.args, ["-e", ponyEntry]);
+			assert.equal(apiAstra.env?.PONYTAIL_DEFAULT_MODE, "full");
+			assert.equal(apiAstra.tools, undefined);
+
+			const openrouterAstra = resolveChildExtensions("openrouter/openai/gpt-6.3-astra", {
+				agentDir: dir,
+				processEnv: {},
+				piVersion: "1.10.0",
+			});
+			assert.deepEqual(openrouterAstra.args, []);
+			assert.equal(openrouterAstra.env, undefined);
+			assert.equal(openrouterAstra.tools, undefined);
+
+			// Explicit env override for image generation is preserved
+			const customEnv = resolveChildExtensions("openai-codex/gpt-6.3-astra:medium", {
+				agentDir: dir,
+				processEnv: { PI_OPENAI_CODEX_COMPAT_IMAGE_GENERATION: "true" },
+				piVersion: "1.10.0",
+			});
+			assert.equal(customEnv.env?.PI_OPENAI_CODEX_COMPAT_IMAGE_GENERATION, "true");
+
+			// Graceful degradation when compat package is missing
+			fs.rmSync(compatPkg, { recursive: true, force: true });
+			const withoutCompat = resolveChildExtensions("openai-codex/gpt-6.3-astra:medium", {
+				agentDir: dir,
+				processEnv: {},
+				piVersion: "1.10.0",
+				tools: ["read", "bash", "edit", "write"],
+			});
+			assert.deepEqual(withoutCompat.args, ["-e", longCtxEntry, "-e", ponyEntry]);
+			assert.equal(withoutCompat.tools, undefined);
 
 			const fable = resolveChildExtensions("anthropic/claude-fable-5-2:xhigh", { agentDir: dir, processEnv: {} });
 			assert.deepEqual(fable.args, ["-e", anthEntry]);
@@ -488,6 +682,8 @@ describe("docs/pi-setup companion helpers & assets", () => {
 		assert.match(patch, /subagent-companion\.ts/);
 		assert.match(patch, /--no-skills/);
 		assert.match(patch, /--no-mcp/);
+		assert.match(patch, /piVersion:\s*VERSION/);
+		assert.match(patch, /childExtensions\.tools/);
 		assert.doesNotMatch(patch, /getAgentDir\(\)/);
 		const verifyScript = fs.readFileSync(path.join(root, "docs", "pi-setup", "verify-pi-setup.mjs"), "utf8");
 		assert.match(verifyScript, /DefaultResourceLoader/);
@@ -952,6 +1148,166 @@ describe("companion drift detection, verification, and sync", () => {
 			});
 			assert.deepEqual(partAEval.failures, []);
 			assert.deepEqual(partAEval.warnings, []);
+		} finally {
+			fs.rmSync(tmp, { recursive: true, force: true });
+		}
+	});
+
+	it("evaluates verify-pi-setup Codex companion load, ordering, and config checks", () => {
+		const tmp = makeTempDir();
+		try {
+			const parsed = parseVerifyArgs(["--pi-package", "/pi", "--expect-companion", "--expect-codex-compat"]);
+			assert.equal(parsed.ok, true);
+			assert.equal(parsed.opts?.expectCodexCompat, true);
+
+			const longCtxPath = "/agent/npm/node_modules/pi-openai-long-context/index.ts";
+			const compatPath = "/agent/npm/node_modules/pi-openai-codex-compat/extensions/index.ts";
+			const goodChild = {
+				source: "/agent/extensions/subagent/subagent-companion.ts",
+				args: ["-e", longCtxPath, "-e", compatPath],
+				tools: ["read", "bash", "edit", "write", "grep", "find", "ls", "apply_patch", "exec_command", "write_stdin", "shell_command"],
+				envKeys: ["PI_OPENAI_CODEX_COMPAT_IMAGE_GENERATION"],
+			};
+
+			// Clean full setup -> zero failures, zero warnings
+			fs.writeFileSync(path.join(tmp, "openai-long-context.json"), JSON.stringify({ autoEnable: true }));
+			fs.writeFileSync(
+				path.join(tmp, "openai-codex-compat.json"),
+				JSON.stringify({ speed: "fast", autoCompactAtPercent: 90 }),
+			);
+			const clean = evaluateCodexCompanionChecks({
+				loadedExtPaths: [longCtxPath, compatPath],
+				codexCompanionConfigs: inspectCodexCompanionConfigs(tmp, { compactionEnabled: true }),
+				piVersion: "1.10.0",
+				expectCompanion: true,
+				expectCodexCompat: true,
+				resolvedCodexChild: goodChild,
+				installedSubagentHasToolsWiring: true,
+			});
+			assert.equal(clean.longContextLoaded, true);
+			assert.equal(clean.codexCompatLoaded, true);
+			assert.equal(clean.codexExtensionOrderOk, true);
+			assert.deepEqual(clean.failures, []);
+			assert.deepEqual(clean.warnings, []);
+
+			// Reversed load order -> hard failure under Part B
+			const reversed = evaluateCodexCompanionChecks({
+				loadedExtPaths: [compatPath, longCtxPath],
+				codexCompanionConfigs: inspectCodexCompanionConfigs(tmp, { compactionEnabled: true }),
+				piVersion: "1.10.0",
+				expectCompanion: true,
+				expectCodexCompat: true,
+				resolvedCodexChild: goodChild,
+				installedSubagentHasToolsWiring: true,
+			});
+			assert.equal(reversed.codexExtensionOrderOk, false);
+			assert.ok(reversed.failures.some((f) => f.includes("before pi-openai-codex-compat")));
+
+			// Missing packages & broken child wiring & Pi < 1.10.0 under --expect-codex-compat -> hard failures
+			const missingHard = evaluateCodexCompanionChecks({
+				loadedExtPaths: [],
+				codexCompanionConfigs: inspectCodexCompanionConfigs(tmp, { compactionEnabled: true }),
+				piVersion: "1.9.0",
+				expectCompanion: true,
+				expectCodexCompat: true,
+				resolvedCodexChild: { source: "x", args: ["-e", longCtxPath], tools: ["read", "bash"] },
+				installedSubagentHasToolsWiring: false,
+			});
+			assert.ok(missingHard.failures.some((f) => f.includes("requires Pi 1.10.0+")));
+			assert.ok(missingHard.failures.some((f) => f.includes("pi-openai-long-context did not load")));
+			assert.ok(missingHard.failures.some((f) => f.includes("pi-openai-codex-compat did not load")));
+			assert.ok(missingHard.failures.some((f) => f.includes("did not resolve pi-openai-codex-compat")));
+			assert.ok(missingHard.failures.some((f) => f.includes("did not expand Codex replacement tools")));
+			assert.ok(missingHard.failures.some((f) => f.includes("childExtensions.tools")));
+
+			// Child resolver import error surfaces as warning instead of silent pass
+			const childImportErr = evaluateCodexCompanionChecks({
+				loadedExtPaths: [longCtxPath, compatPath],
+				codexCompanionConfigs: inspectCodexCompanionConfigs(tmp, { compactionEnabled: true }),
+				piVersion: "1.10.0",
+				expectCompanion: true,
+				expectCodexCompat: true,
+				resolvedCodexChild: null,
+				resolvedCodexChildError: "ERR_UNSUPPORTED_NODE_IMPORT",
+				installedSubagentHasToolsWiring: true,
+			});
+			assert.deepEqual(childImportErr.failures, []);
+			assert.ok(childImportErr.warnings.some((w) => w.includes("ERR_UNSUPPORTED_NODE_IMPORT")));
+
+			// Plain --expect-companion on Pi 1.9.0 with long-context loaded -> warning tailored to Fast + native compaction only
+			const missingLegacyCompatOnly = evaluateCodexCompanionChecks({
+				loadedExtPaths: [longCtxPath],
+				codexCompanionConfigs: inspectCodexCompanionConfigs(tmp, { compactionEnabled: true }),
+				piVersion: "1.9.0",
+				expectCompanion: true,
+				expectCodexCompat: false,
+			});
+			assert.deepEqual(missingLegacyCompatOnly.failures, []);
+			assert.ok(missingLegacyCompatOnly.warnings.some((w) => w.includes("older than 1.10.0")));
+			assert.ok(missingLegacyCompatOnly.warnings.every((w) => !w.includes("872k long context")));
+
+			// Preserved user overrides (autoEnable: false, speed: "standard", compaction.enabled: false) -> warnings, not failures
+			fs.writeFileSync(path.join(tmp, "openai-long-context.json"), JSON.stringify({ autoEnable: false }));
+			fs.writeFileSync(path.join(tmp, "openai-codex-compat.json"), JSON.stringify({ speed: "standard" }));
+			const overrides = evaluateCodexCompanionChecks({
+				loadedExtPaths: [longCtxPath, compatPath],
+				codexCompanionConfigs: inspectCodexCompanionConfigs(tmp, { compactionEnabled: false }),
+				piVersion: "1.10.0",
+				expectCompanion: true,
+				expectCodexCompat: true,
+				resolvedCodexChild: goodChild,
+				installedSubagentHasToolsWiring: true,
+			});
+			assert.deepEqual(overrides.failures, []);
+			assert.ok(overrides.warnings.some((w) => w.includes("autoEnable=false")));
+			assert.ok(overrides.warnings.some((w) => w.includes('speed="standard"')));
+			assert.ok(overrides.warnings.some((w) => w.includes("autoCompactAtPercent")));
+			assert.ok(overrides.warnings.some((w) => w.includes("compaction.enabled=false")));
+
+			// speedByModel override (bare or provider-qualified) satisfies Fast check even when global speed is "standard"
+			for (const key of ["gpt-6.3-astra", "openai-codex/gpt-6.3-astra"]) {
+				fs.writeFileSync(
+					path.join(tmp, "openai-codex-compat.json"),
+					JSON.stringify({ speed: "standard", speedByModel: { [key]: "ultrafast" }, autoCompactAtPercent: 90 }),
+				);
+				const modelSpeedOk = evaluateCodexCompanionChecks({
+					loadedExtPaths: [longCtxPath, compatPath],
+					codexCompanionConfigs: inspectCodexCompanionConfigs(tmp, { compactionEnabled: true }),
+					piVersion: "1.10.0",
+					expectCompanion: true,
+					expectCodexCompat: true,
+					resolvedCodexChild: goodChild,
+					installedSubagentHasToolsWiring: true,
+				});
+				assert.deepEqual(modelSpeedOk.failures, []);
+				assert.ok(!modelSpeedOk.warnings.some((w) => w.includes("Fast mode is off")));
+			}
+
+			// Malformed config JSON -> hard failure under Part B
+			fs.writeFileSync(path.join(tmp, "openai-codex-compat.json"), "{bad json");
+			const badJson = evaluateCodexCompanionChecks({
+				loadedExtPaths: [longCtxPath, compatPath],
+				codexCompanionConfigs: inspectCodexCompanionConfigs(tmp, { compactionEnabled: true }),
+				piVersion: "1.10.0",
+				expectCompanion: true,
+				expectCodexCompat: true,
+				resolvedCodexChild: goodChild,
+				installedSubagentHasToolsWiring: true,
+			});
+			assert.ok(badJson.failures.some((f) => f.includes("openai-codex-compat.json is invalid")));
+
+			// Part A-only verifier call (expectCompanion: false, expectCodexCompat: false): zero failures, no Part B preference spam
+			const partAOnly = evaluateCodexCompanionChecks({
+				loadedExtPaths: [compatPath, longCtxPath],
+				codexCompanionConfigs: inspectCodexCompanionConfigs(tmp, { compactionEnabled: false }),
+				piVersion: "1.10.0",
+				expectCompanion: false,
+				expectCodexCompat: false,
+			});
+			assert.deepEqual(partAOnly.failures, []);
+			assert.ok(partAOnly.warnings.some((w) => w.includes("before pi-openai-codex-compat")));
+			assert.ok(partAOnly.warnings.some((w) => w.includes("openai-codex-compat.json is invalid")));
+			assert.ok(!partAOnly.warnings.some((w) => w.includes("compaction.enabled=false")));
 		} finally {
 			fs.rmSync(tmp, { recursive: true, force: true });
 		}

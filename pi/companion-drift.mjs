@@ -24,9 +24,9 @@ export const COMPANION_MANIFEST = {
 	testedUpstreamIndexSha256: "530aeb84f0d5de60716c50b267bbe53a3b28824fab9534964f339b19b74ecfa0",
 	testedUpstreamAgentsSha256: "cc85ecd33b89aa575bea3d2a9a9da7654a6305da4de02e5041aa5342a1de29b4",
 	patchFile: "subagent-1.9.0.patch",
-	patchSha256: "0f740f06c40b159095700214f53aef3b3da65d5a36d62b047c1c44076e308307",
+	patchSha256: "504225ba30896c42c348823ce62a30e9e2c607ad22679e3e41a15a96bc689eba",
 	companionFile: "subagent-companion.ts",
-	companionSha256: "c67d3e06543d080585691605a7acae20b8ea4cef83cf1bc017bc61526ec36740",
+	companionSha256: "65e8be76b5ad7b837e47a400b27b27e216e84117033d2ad4d85ea4c0f587fc74",
 	agents: {
 		"codex.md": {
 			name: "codex",

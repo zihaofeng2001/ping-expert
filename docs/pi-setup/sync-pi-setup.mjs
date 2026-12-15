@@ -356,7 +356,7 @@ function syncSubagentStep(opts, drift, docsPiSetupDir, ensureBackupDir, nextStat
 		if (!opts.apply) {
 			if (untestedBase) {
 				warnings.push(
-					`Pi ${piPkg.version || "unknown"} bundled subagent differs from the tested 1.9.0 base (untested_base=true), though the patch applies cleanly.`,
+					`Pi ${piPkg.version || "unknown"} bundled subagent differs from the tested 1.9.0 / 1.10.0 base (untested_base=true), though the patch applies cleanly.`,
 				);
 			}
 			return {
@@ -456,7 +456,7 @@ function syncSubagentStep(opts, drift, docsPiSetupDir, ensureBackupDir, nextStat
 
 		if (untestedBase) {
 			warnings.push(
-				`Pi ${piPkg.version || "unknown"} bundled subagent differs from the tested 1.9.0 base (untested_base=true); verify with verify-pi-setup.mjs.`,
+				`Pi ${piPkg.version || "unknown"} bundled subagent differs from the tested 1.9.0 / 1.10.0 base (untested_base=true); verify with verify-pi-setup.mjs.`,
 			);
 		}
 		return {

@@ -7,7 +7,8 @@
  * - extension loading has no errors (and flags subagent-specific errors for rollback)
  * - ping-expert registered its MCP server
  * - optional companion checks (no Ponytail extension/skills in main session,
- *   pi-anthropic-auth and local subagent loaded)
+ *   pi-anthropic-auth and local subagent loaded, plus optional pi-openai-long-context
+ *   and pi-openai-codex-compat load/order/config checks)
  * - models.json parses cleanly (built-in openai-codex models survive when
  *   gpt-6.3-astra is configured for the companion codex agent, and built-in
  *   claude-fable-5-2 survives when claude-mythos-5-2 is configured)
@@ -21,6 +22,7 @@
  *     [--agent-dir /path/to/.pi/agent] \
  *     [--repo-dir /path/to/ping-expert] \
  *     [--expect-companion] \
+ *     [--expect-codex-compat] \
  *     [--expect-mythos]
  */
 
@@ -35,10 +37,11 @@ export function parseArgs(argv) {
 		piPackage: "",
 		repoDir: defaultRepoDir(),
 		expectCompanion: false,
+		expectCodexCompat: false,
 		expectMythos: false,
 	};
 	const valueFlags = new Set(["--agent-dir", "--pi-package", "--repo-dir"]);
-	const boolFlags = new Set(["--expect-companion", "--expect-mythos"]);
+	const boolFlags = new Set(["--expect-companion", "--expect-codex-compat", "--expect-mythos"]);
 
 	for (let i = 0; i < argv.length; i += 1) {
 		const rawArg = argv[i];
@@ -78,6 +81,7 @@ export function parseArgs(argv) {
 				return { ok: false, error: `Flag ${flag} does not accept a value` };
 			}
 			if (flag === "--expect-companion") opts.expectCompanion = true;
+			else if (flag === "--expect-codex-compat") opts.expectCodexCompat = true;
 			else if (flag === "--expect-mythos") opts.expectMythos = true;
 		} else {
 			return { ok: false, error: `Unknown argument: ${rawArg}` };
@@ -291,6 +295,228 @@ export function evaluateCompanionDriftChecks({ companionDrift, modelRuntime, exp
 	return { failures, warnings, agentModels };
 }
 
+function isPlainObject(value) {
+	return Boolean(value && typeof value === "object" && !Array.isArray(value));
+}
+
+function parseSemverLoose(version) {
+	if (typeof version !== "string") return null;
+	const match = /^\s*v?(\d+)\.(\d+)\.(\d+)(-[^\s+]+)?(?:\+[^\s]+)?\s*$/.exec(version);
+	if (!match) return null;
+	return {
+		major: Number(match[1]),
+		minor: Number(match[2]),
+		patch: Number(match[3]),
+		prerelease: Boolean(match[4]),
+	};
+}
+
+function isVersionBelow(version, target) {
+	const actual = parseSemverLoose(version);
+	const minimum = parseSemverLoose(target);
+	if (!actual || !minimum) return false;
+	if (actual.major !== minimum.major) return actual.major < minimum.major;
+	if (actual.minor !== minimum.minor) return actual.minor < minimum.minor;
+	if (actual.patch !== minimum.patch) return actual.patch < minimum.patch;
+	return actual.prerelease && !minimum.prerelease;
+}
+
+function readJsonObjectFile(filePath) {
+	try {
+		const raw = fs.readFileSync(filePath, "utf8").replace(/^\uFEFF/, "");
+		const parsed = JSON.parse(raw);
+		if (!isPlainObject(parsed)) {
+			return { path: filePath, exists: true, parseError: "root value must be a JSON object", value: null };
+		}
+		return { path: filePath, exists: true, parseError: null, value: parsed };
+	} catch (error) {
+		if (error && error.code === "ENOENT") {
+			return { path: filePath, exists: false, parseError: null, value: null };
+		}
+		return {
+			path: filePath,
+			exists: true,
+			parseError: error instanceof Error ? error.message : String(error),
+			value: null,
+		};
+	}
+}
+
+export function inspectCodexCompanionConfigs(agentDir, { compactionEnabled = null } = {}) {
+	const longContextRes = readJsonObjectFile(path.join(agentDir, "openai-long-context.json"));
+	const codexCompatRes = readJsonObjectFile(path.join(agentDir, "openai-codex-compat.json"));
+	const speedByModel = isPlainObject(codexCompatRes.value?.speedByModel) ? codexCompatRes.value.speedByModel : null;
+
+	return {
+		longContext: {
+			path: longContextRes.path,
+			exists: longContextRes.exists,
+			parseError: longContextRes.parseError,
+			autoEnable: longContextRes.value?.autoEnable ?? null,
+		},
+		codexCompat: {
+			path: codexCompatRes.path,
+			exists: codexCompatRes.exists,
+			parseError: codexCompatRes.parseError,
+			speed: typeof codexCompatRes.value?.speed === "string" ? codexCompatRes.value.speed : null,
+			speedByModel,
+			autoCompactAtPercent:
+				typeof codexCompatRes.value?.autoCompactAtPercent === "number"
+					? codexCompatRes.value.autoCompactAtPercent
+					: null,
+		},
+		compactionEnabled: typeof compactionEnabled === "boolean" ? compactionEnabled : null,
+	};
+}
+
+export function evaluateCodexCompanionChecks({
+	loadedExtPaths = [],
+	codexCompanionConfigs,
+	piVersion = null,
+	expectCompanion = false,
+	expectCodexCompat = false,
+	resolvedCodexChild = null,
+	resolvedCodexChildError = null,
+	installedSubagentHasToolsWiring = null,
+}) {
+	const normalizedPaths = loadedExtPaths.map((p) => String(p || "").replace(/\\/g, "/"));
+	const longContextIdx = normalizedPaths.findIndex((p) => /(?:^|\/)pi-openai-long-context(?:\/|$)/.test(p));
+	const codexCompatIdx = normalizedPaths.findIndex((p) => /(?:^|\/)pi-openai-codex-compat(?:\/|$)/.test(p));
+	const longContextLoaded = longContextIdx !== -1;
+	const codexCompatLoaded = codexCompatIdx !== -1;
+	const codexExtensionOrderOk = !(longContextLoaded && codexCompatLoaded) || longContextIdx < codexCompatIdx;
+	const strictPartB = Boolean(expectCompanion || expectCodexCompat);
+
+	const failures = [];
+	const warnings = [];
+	const reportIssue = (msg) => {
+		if (strictPartB) failures.push(msg);
+		else warnings.push(msg);
+	};
+
+	if (!codexExtensionOrderOk) {
+		reportIssue(
+			"pi-openai-long-context must appear before pi-openai-codex-compat in settings.json packages so long context initializes before Codex compaction hooks",
+		);
+	}
+
+	if (codexCompanionConfigs?.longContext?.parseError) {
+		reportIssue(`openai-long-context.json is invalid: ${codexCompanionConfigs.longContext.parseError}`);
+	}
+	if (codexCompanionConfigs?.codexCompat?.parseError) {
+		reportIssue(`openai-codex-compat.json is invalid: ${codexCompanionConfigs.codexCompat.parseError}`);
+	}
+
+	if (expectCodexCompat) {
+		if (isVersionBelow(piVersion, "1.10.0")) {
+			failures.push(`pi-openai-codex-compat requires Pi 1.10.0+ (detected Pi ${piVersion})`);
+		}
+		if (!longContextLoaded) failures.push("pi-openai-long-context did not load");
+		if (!codexCompatLoaded) failures.push("pi-openai-codex-compat did not load");
+
+		if (resolvedCodexChild) {
+			const childNormalized = (resolvedCodexChild.args || [])
+				.filter((arg) => arg !== "-e")
+				.map((arg) => String(arg || "").replace(/\\/g, "/"));
+			const childLongCtxIdx = childNormalized.findIndex((p) => /(?:^|\/)pi-openai-long-context(?:\/|$)/.test(p));
+			const childCompatIdx = childNormalized.findIndex((p) => /(?:^|\/)pi-openai-codex-compat(?:\/|$)/.test(p));
+			if (childLongCtxIdx === -1) {
+				failures.push("installed subagent-companion.ts did not resolve pi-openai-long-context for openai-codex/gpt-6.3-astra");
+			}
+			if (childCompatIdx === -1) {
+				failures.push("installed subagent-companion.ts did not resolve pi-openai-codex-compat for openai-codex/gpt-6.3-astra");
+			}
+			if (childLongCtxIdx !== -1 && childCompatIdx !== -1 && childCompatIdx < childLongCtxIdx) {
+				failures.push("installed subagent-companion.ts resolved pi-openai-codex-compat before pi-openai-long-context");
+			}
+			const childTools = Array.isArray(resolvedCodexChild.tools) ? resolvedCodexChild.tools : [];
+			if (!childTools.includes("apply_patch") || !childTools.includes("exec_command")) {
+				failures.push(
+					"installed subagent-companion.ts did not expand Codex replacement tools (apply_patch, exec_command) for the codex subagent",
+				);
+			}
+		} else if (resolvedCodexChildError) {
+			warnings.push(`could not inspect installed subagent-companion.ts child wiring: ${resolvedCodexChildError}`);
+		} else {
+			failures.push("installed extensions/subagent/subagent-companion.ts is missing; codex subagents will not receive Codex companion extensions");
+		}
+		if (installedSubagentHasToolsWiring === false) {
+			failures.push(
+				"installed extensions/subagent/index.ts does not pass expanded childExtensions.tools to --tools; codex subagents would lose edit/write/bash tools under pi-openai-codex-compat",
+			);
+		}
+	} else if (expectCompanion && (!longContextLoaded || !codexCompatLoaded)) {
+		const missing = [
+			...(!longContextLoaded ? ["pi-openai-long-context"] : []),
+			...(!codexCompatLoaded ? ["pi-openai-codex-compat"] : []),
+		];
+		const missingCapabilities = [
+			...(!codexCompatLoaded ? ["Codex Fast and native compaction"] : []),
+			...(!longContextLoaded ? ["872k long context"] : []),
+		].join(" plus ");
+		if (isVersionBelow(piVersion, "1.10.0") && !codexCompatLoaded) {
+			warnings.push(
+				`${missing.join(" and ")} not loaded (Pi ${piVersion} is older than 1.10.0; run \`pi update\` and re-run SETUP_PI.md Part B for ${missingCapabilities})`,
+			);
+		} else {
+			warnings.push(`${missing.join(" and ")} not loaded; re-run SETUP_PI.md Part B for ${missingCapabilities}`);
+		}
+	}
+
+	if (strictPartB && (longContextLoaded || expectCodexCompat) && codexCompanionConfigs?.longContext && !codexCompanionConfigs.longContext.parseError) {
+		const lc = codexCompanionConfigs.longContext;
+		if (!lc.exists) {
+			warnings.push(
+				'openai-long-context.json is missing; automatic 872k context is off (set {"autoEnable": true} or use /long-context)',
+			);
+		} else if (lc.autoEnable !== true) {
+			warnings.push(
+				`openai-long-context.json has autoEnable=${JSON.stringify(lc.autoEnable)}; automatic 872k long context is off`,
+			);
+		}
+	}
+
+	if (strictPartB && (codexCompatLoaded || expectCodexCompat) && codexCompanionConfigs?.codexCompat && !codexCompanionConfigs.codexCompat.parseError) {
+		const cc = codexCompanionConfigs.codexCompat;
+		if (!cc.exists) {
+			warnings.push(
+				'openai-codex-compat.json is missing; Codex requests default to speed="standard" without autoCompactAtPercent',
+			);
+		} else {
+			const modelSpecificSpeed =
+				typeof cc.speedByModel?.["gpt-6.3-astra"] === "string"
+					? cc.speedByModel["gpt-6.3-astra"]
+					: typeof cc.speedByModel?.["openai-codex/gpt-6.3-astra"] === "string"
+						? cc.speedByModel["openai-codex/gpt-6.3-astra"]
+						: null;
+			const effectiveAstraSpeed = modelSpecificSpeed ?? cc.speed ?? "standard";
+			if (effectiveAstraSpeed !== "fast" && effectiveAstraSpeed !== "ultrafast") {
+				warnings.push(
+					`openai-codex-compat.json configures speed=${JSON.stringify(effectiveAstraSpeed)} for gpt-6.3-astra (Fast mode is off)`,
+				);
+			}
+			if (typeof cc.autoCompactAtPercent !== "number") {
+				warnings.push(
+					"openai-codex-compat.json does not set autoCompactAtPercent (using Pi's reserveTokens compaction threshold)",
+				);
+			}
+		}
+		if (codexCompanionConfigs.compactionEnabled === false) {
+			warnings.push(
+				"Pi auto-compaction is disabled (compaction.enabled=false in settings.json); pi-openai-codex-compat's autoCompactAtPercent and automatic native compaction will not run until enabled",
+			);
+		}
+	}
+
+	return {
+		longContextLoaded,
+		codexCompatLoaded,
+		codexExtensionOrderOk,
+		failures,
+		warnings,
+	};
+}
+
 async function main() {
 	const parsed = parseArgs(process.argv.slice(2));
 	if (!parsed.ok) {
@@ -329,6 +555,11 @@ async function main() {
 
 	const subagentErrors = extRes.errors.filter((e) =>
 		String(e.path || "").replace(/\\/g, "/").includes("/extensions/subagent/"),
+	);
+	const codexCompatErrors = extRes.errors.filter((e) =>
+		/(?:^|\/|:)(?:pi-openai-codex-compat|pi-openai-long-context)(?:\/|@|$)/.test(
+			String(e.path || "").replace(/\\/g, "/"),
+		),
 	);
 	const failures = [];
 	const warnings = [];
@@ -404,6 +635,73 @@ async function main() {
 	failures.push(...driftEval.failures);
 	warnings.push(...driftEval.warnings);
 
+	const compactionEnabled =
+		typeof settingsManager.getCompactionEnabled === "function" ? settingsManager.getCompactionEnabled() : null;
+	const codexCompanionConfigs = inspectCodexCompanionConfigs(opts.agentDir, { compactionEnabled });
+
+	const readInstalledPkgVersion = (pkgName) => {
+		const res = readJsonObjectFile(path.join(opts.agentDir, "npm", "node_modules", pkgName, "package.json"));
+		return typeof res.value?.version === "string" ? res.value.version : null;
+	};
+	const codexCompanionVersions = {
+		longContext: readInstalledPkgVersion("pi-openai-long-context"),
+		codexCompat: readInstalledPkgVersion("pi-openai-codex-compat"),
+	};
+
+	const installedSubagentIndex = path.join(opts.agentDir, "extensions", "subagent", "index.ts");
+	let installedSubagentHasToolsWiring = null;
+	if (fs.existsSync(installedSubagentIndex)) {
+		try {
+			const idxText = fs.readFileSync(installedSubagentIndex, "utf8");
+			installedSubagentHasToolsWiring = idxText.includes("childExtensions.tools");
+		} catch {
+			installedSubagentHasToolsWiring = false;
+		}
+	}
+
+	let resolvedCodexChild = null;
+	let resolvedCodexChildError = null;
+	const installedCompanion = path.join(opts.agentDir, "extensions", "subagent", "subagent-companion.ts");
+	if (fs.existsSync(installedCompanion)) {
+		try {
+			const mod = await import(pathToFileURL(installedCompanion).href);
+			if (typeof mod.resolveChildExtensions === "function") {
+				const resolved = mod.resolveChildExtensions("openai-codex/gpt-6.3-astra:medium", {
+					agentDir: opts.agentDir,
+					piVersion: companionDrift.piVersion ?? undefined,
+					tools: ["read", "bash", "edit", "write", "grep", "find", "ls"],
+				});
+				resolvedCodexChild = {
+					source: installedCompanion,
+					args: resolved.args,
+					tools: resolved.tools ?? null,
+					envKeys: resolved.env
+						? Object.keys(resolved.env).filter(
+								(k) => k.startsWith("PONYTAIL_") || k.startsWith("PI_OPENAI_CODEX_COMPAT_"),
+							)
+						: [],
+				};
+			} else {
+				resolvedCodexChildError = "installed subagent-companion.ts does not export resolveChildExtensions";
+			}
+		} catch (error) {
+			resolvedCodexChildError = error instanceof Error ? error.message : String(error);
+		}
+	}
+
+	const codexCompanionEval = evaluateCodexCompanionChecks({
+		loadedExtPaths,
+		codexCompanionConfigs,
+		piVersion: companionDrift.piVersion,
+		expectCompanion: opts.expectCompanion,
+		expectCodexCompat: opts.expectCodexCompat,
+		resolvedCodexChild,
+		resolvedCodexChildError,
+		installedSubagentHasToolsWiring,
+	});
+	failures.push(...codexCompanionEval.failures);
+	warnings.push(...codexCompanionEval.warnings);
+
 	await session.dispose();
 
 	const report = {
@@ -411,9 +709,18 @@ async function main() {
 		agentDir: opts.agentDir,
 		extensionErrors: extRes.errors,
 		subagentErrors,
+		codexCompatErrors,
 		pingExpertRegistered: Boolean(extRes.runtime.mcpServers.get("ping-expert")),
 		anthropicAuthLoaded,
 		subagentLoaded,
+		longContextLoaded: codexCompanionEval.longContextLoaded,
+		codexCompatLoaded: codexCompanionEval.codexCompatLoaded,
+		codexExtensionOrderOk: codexCompanionEval.codexExtensionOrderOk,
+		codexCompanionVersions,
+		codexCompanionConfigs,
+		resolvedCodexChild,
+		resolvedCodexChildError,
+		installedSubagentHasToolsWiring,
 		ponytailExtLoaded,
 		ponytailSkillsLoaded,
 		sectionKeys: Object.keys(sections),
