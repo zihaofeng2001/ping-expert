@@ -2575,6 +2575,27 @@ def tracked_files(workdir):
     return ["", "Files of the checkout, relative to %s (collected by ping-expert):" % workdir, names]
 
 
+AGY_HEADLESS_PERMISSION_RE = re.compile(
+    r'tool required the "([^"]+)" permission that headless mode cannot prompt for'
+    r"|headless mode cannot prompt for.*auto-denied"
+    r"|permissions\.allow in settings\.json|--dangerously-skip-permissions",
+    re.IGNORECASE,
+)
+
+
+def _sanitize_agy_error(detail):
+    """Replace agy's raw headless permission-denial text so we never suggest loosening settings.json."""
+    match = AGY_HEADLESS_PERMISSION_RE.search(detail or "")
+    if not match:
+        return detail
+    tool = match.group(1) or "tool"
+    return (
+        "Antigravity advisor attempted a %s call outside its allowed workspace roots in headless mode "
+        "and produced no answer (out-of-workspace reads and write/command/MCP tools are blocked by design; "
+        "do not loosen agy settings.json or permissions)." % tool
+    )
+
+
 def run_agy_advisor(model, parts, diff_info, files_lines, workdir, home, ping_id, on_start):
     """One answer of an Antigravity peer advisor: a fresh, read-only run of the Antigravity CLI."""
     cwd = os.path.join(home, "agy")  # a neutral directory, as for Claude
@@ -2601,8 +2622,15 @@ def run_agy_advisor(model, parts, diff_info, files_lines, workdir, home, ping_id
                 spill_path = write_spill_file(cwd, ping_id, diff_info["spill_text"])
             except OSError:
                 spill_path = None
+        readable_note = (
+            "Readable roots for this headless run: %s (join every listed relative checkout path to "
+            "this directory) and %s (for this ping file and any full-diff spill file). Never call "
+            "read_file on any path outside those two directories (such as ~/.pi or ~/.gemini): "
+            "headless mode auto-denies out-of-workspace reads and aborts the turn with no answer. "
+            "If something lives outside %s, state that you could not check it." % (workdir, cwd, workdir)
+        )
         append(ping, "\n".join(
-            [AGY_ADVISOR_PROMPT, ""] + parts + diff_parts(diff_info, spill_path) + files_lines
+            [AGY_ADVISOR_PROMPT, "", readable_note, ""] + parts + diff_parts(diff_info, spill_path) + files_lines
         ) + "\n")
         code, stdout, stderr = run_cli(cmd, "", cwd, "Antigravity", env=advisor_child_env(),
                                        on_start=on_start, timeout=limit)
@@ -2623,8 +2651,9 @@ def run_agy_advisor(model, parts, diff_info, files_lines, workdir, home, ping_id
         data = {}
     answer = data.get("response")
     if code != 0 or data.get("status") != "SUCCESS" or not isinstance(answer, str) or not answer.strip():
-        detail = str(data.get("error") or stderr.strip() or stdout.strip() or "no output")[-2000:]
-        raise AdvisorError(detail + (NO_NETWORK if NETWORK_ERROR.search(detail) else ""))
+        raw_detail = str(data.get("error") or stderr.strip() or stdout.strip() or "no output")[-2000:]
+        detail = _sanitize_agy_error(raw_detail)
+        raise AdvisorError(detail + (NO_NETWORK if NETWORK_ERROR.search(raw_detail) else ""))
     return {"answer": answer, "model": model, "effort": None}
 
 

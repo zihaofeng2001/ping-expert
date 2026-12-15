@@ -1570,6 +1570,21 @@ describe("companion drift detection, verification, and sync", () => {
 				fs.readdirSync(path.join(backupErrDir, "agents")).filter((f) => f.startsWith(".tmp-ping-expert-retire-")),
 				[],
 			);
+
+			// 6. Leftover orphaned .tmp-ping-expert-retire-*.part files emit an explicit warning
+			const orphanDir = path.join(tmp, "orphan-stage");
+			fs.mkdirSync(path.join(orphanDir, "agents"), { recursive: true });
+			fs.writeFileSync(path.join(orphanDir, "agents", ".tmp-ping-expert-retire-123-deadbeef.part"), RETIRED_FABLE_MD);
+			const orphanRes = runSync({
+				agentDir: orphanDir,
+				repoDir: root,
+				skipSubagent: true,
+				skipModels: true,
+				upgradeOnly: true,
+				apply: false,
+			});
+			assert.equal(orphanRes.ok, true);
+			assert.ok(orphanRes.warnings.some((w) => w.includes(".tmp-ping-expert-retire-123-deadbeef.part")));
 		} finally {
 			fs.rmSync(tmp, { recursive: true, force: true });
 		}

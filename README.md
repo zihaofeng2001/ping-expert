@@ -24,8 +24,9 @@ expert, not a shipped coding subagent. You can
 ## Install
 
 Both setups use Python 3.9+ and the signed-in CLIs for the [three default experts](#requirements)
-(`claude`, `agy`, and `codex`). If you only have some of them installed, setup still
-completes and tells you how to sign in to the rest or narrow the panel.
+(`claude`, `agy`, and `codex`). Setup still completes as long as at least one
+non-same-family expert CLI is available (`claude` or `codex` inside `agy`; any of the
+three in Pi), and tells you how to sign in to the rest or narrow the panel.
 
 ### Quick setup with Antigravity
 

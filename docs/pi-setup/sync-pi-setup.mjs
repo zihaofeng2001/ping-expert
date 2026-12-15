@@ -489,6 +489,23 @@ function syncSubagentStep(opts, drift, docsPiSetupDir, ensureBackupDir, nextStat
 	}
 }
 
+function restoreStagedWithoutClobber(stagedPath, targetPath) {
+	try {
+		fs.linkSync(stagedPath, targetPath);
+		try {
+			fs.unlinkSync(stagedPath);
+		} catch {
+			// Target is restored even if removing the duplicate link fails.
+		}
+		return { restored: true, existsConflict: false };
+	} catch (error) {
+		if (error && error.code === "EEXIST") {
+			return { restored: false, existsConflict: true };
+		}
+		return { restored: false, existsConflict: false, error };
+	}
+}
+
 function syncAgentsStep(opts, drift, docsPiSetupDir, ensureBackupDir, nextState, warnings, errors) {
 	if (opts.skipAgents) {
 		return { action: "skipped-by-flag", items: {}, retired: {} };
@@ -665,19 +682,23 @@ function syncAgentsStep(opts, drift, docsPiSetupDir, ensureBackupDir, nextState,
 
 				const stagedStat = fs.lstatSync(stagedPath);
 				if (stagedStat.isSymbolicLink() || !stagedStat.isFile()) {
-					if (!fs.existsSync(inspected.path)) {
-						fs.renameSync(stagedPath, inspected.path);
+					const restore = restoreStagedWithoutClobber(stagedPath, inspected.path);
+					if (restore.restored) {
 						stagedPath = null;
 					}
-					warnings.push(`agents/${file} is no longer a regular file; left untouched.`);
+					warnings.push(
+						stagedPath && fs.existsSync(stagedPath)
+							? `agents/${file} is no longer a regular file; staged copy preserved at ${stagedPath}.`
+							: `agents/${file} is no longer a regular file; left untouched.`,
+					);
 					retired[file] = { action: "skip-symlink", applied: false, isSymlink: stagedStat.isSymbolicLink() };
 					continue;
 				}
 				const stagedRaw = fs.readFileSync(stagedPath, "utf8");
 				const stagedSha = sha256Text(stagedRaw);
 				if (!officialSet.has(stagedSha)) {
-					if (!fs.existsSync(inspected.path)) {
-						fs.renameSync(stagedPath, inspected.path);
+					const restore = restoreStagedWithoutClobber(stagedPath, inspected.path);
+					if (restore.restored) {
 						stagedPath = null;
 						warnings.push(`agents/${file} changed before removal and no longer matches an official retired template; restored untouched.`);
 					} else {
@@ -714,14 +735,15 @@ function syncAgentsStep(opts, drift, docsPiSetupDir, ensureBackupDir, nextState,
 				delete nextState.agent_templates[file];
 				retired[file] = { action: "remove-retired", applied: true, backupPath, reason: info.reason };
 			} catch (error) {
-				if (stagedPath && fs.existsSync(stagedPath) && !fs.existsSync(inspected.path)) {
-					try {
-						fs.renameSync(stagedPath, inspected.path);
-					} catch {
-						// Best-effort restore.
+				if (stagedPath && fs.existsSync(stagedPath)) {
+					const restore = restoreStagedWithoutClobber(stagedPath, inspected.path);
+					if (restore.restored) {
+						stagedPath = null;
 					}
 				}
-				const msg = `Failed to back up and remove retired agents/${file}: ${error instanceof Error ? error.message : String(error)}`;
+				const stagedNote =
+					stagedPath && fs.existsSync(stagedPath) ? ` (staged copy preserved at ${stagedPath})` : "";
+				const msg = `Failed to back up and remove retired agents/${file}: ${error instanceof Error ? error.message : String(error)}${stagedNote}`;
 				errors.push(msg);
 				retired[file] = { action: "error-remove-retired", applied: false, error: msg };
 			}
@@ -730,6 +752,24 @@ function syncAgentsStep(opts, drift, docsPiSetupDir, ensureBackupDir, nextState,
 		const msg = `Could not inspect retired agents/${file}: ${inspected.error || "unreadable"}`;
 		errors.push(msg);
 		retired[file] = { action: "error-unreadable", applied: false, error: msg };
+	}
+
+	const agentsDir = path.join(opts.agentDir, "agents");
+	try {
+		const dirStat = fs.lstatSync(agentsDir);
+		if (!dirStat.isSymbolicLink() && dirStat.isDirectory()) {
+			const orphans = fs
+				.readdirSync(agentsDir)
+				.filter((name) => name.startsWith(".tmp-ping-expert-retire-") && name.endsWith(".part"))
+				.sort();
+			if (orphans.length > 0) {
+				warnings.push(
+					`Found leftover retired-agent staging file(s) in agents/ (${orphans.join(", ")}); inspect or remove manually.`,
+				);
+			}
+		}
+	} catch {
+		// agents/ does not exist or is unreadable; nothing to warn.
 	}
 
 	return { items, retired };

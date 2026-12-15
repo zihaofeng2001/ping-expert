@@ -774,6 +774,22 @@ class PingExpertTest(unittest.TestCase):
         self.assertIn("could not answer: Antigravity CLI not found", text)
         self.assertEqual(os.listdir(os.path.join(self.env["PING_EXPERT_HOME"], "test", "agy")), [])
 
+        # Headless out-of-workspace read_file permission error is sanitized so we never suggest loosening settings.json,
+        # and the ping prompt explicitly names workdir as the readable root.
+        raw_perm_err = (
+            'jetski: no output produced — a tool required the "read_file" permission that headless mode '
+            'cannot prompt for, so it was auto-denied. Add an allow-rule under permissions.allow in '
+            'settings.json (e.g. read_file(<target>)). Alternatively, re-run with '
+            '--dangerously-skip-permissions to auto-approve all tools.'
+        )
+        text, failed = self.client(PING_EXPERT_SECOND="gemini-4-carbon-high", FAKE_AGY_ERROR=raw_perm_err).tool(
+            "ask_expert", question="perm check", workdir=self.workdir)
+        self.assertFalse(failed, text)
+        self.assertIn("attempted a read_file call outside its allowed workspace roots", text)
+        self.assertNotIn("--dangerously-skip-permissions", text)
+        self.assertNotIn("Add an allow-rule", text)
+        self.assertIn("Readable roots for this headless run: %s" % self.workdir, self.second_calls()[-1]["prompt"])
+
     def test_second_advisor_gets_the_files_of_a_directory_outside_git(self):
         for name in ("src/a.py", "node_modules/x/y.js", ".cache/z"):
             os.makedirs(os.path.dirname(os.path.join(self.workdir, name)))
