@@ -20,6 +20,20 @@ import time
 import uuid
 
 args = sys.argv[1:]
+if args and args[0] == "sandbox":
+    probe_log = os.environ.get("FAKE_CODEX_SANDBOX_LOG")
+    if probe_log:
+        with open(probe_log, "a") as f:
+            f.write(json.dumps({"args": args, "cwd": os.getcwd()}) + "\n")
+    sleep_s = float(os.environ.get("FAKE_CODEX_SANDBOX_SLEEP", "0"))
+    if sleep_s:
+        time.sleep(sleep_s)
+    fail_msg = os.environ.get("FAKE_CODEX_SANDBOX_FAIL")
+    if fail_msg:
+        sys.stderr.write(fail_msg + "\n")
+        sys.exit(int(os.environ.get("FAKE_CODEX_SANDBOX_EXIT", "1")))
+    sys.exit(0)
+
 prompt = sys.stdin.read()
 started = time.time()
 is_advisor = "-s" in args and "read-only" in args

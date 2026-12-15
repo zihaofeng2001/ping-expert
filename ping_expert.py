@@ -25,6 +25,7 @@ import random
 import re
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import tempfile
@@ -112,9 +113,35 @@ ADVISOR_BACKENDS = ("claude", "agy", "codex")
 CODEX_ADVISOR_ALLOWED_ITEMS = frozenset({
     "agent_message", "reasoning", "command_execution", "todo_list", "error",
 })
+CODEX_ROFS_ADVISOR_ALLOWED_ITEMS = frozenset({
+    "agent_message", "reasoning", "todo_list", "error",
+})
 CODEX_ADVISOR_ALLOWED_MCP_TOOLS = frozenset({
     "list_mcp_resources", "list_mcp_resource_templates",
 })
+ROFS_TOOL_NAMES = ("read_file", "list_dir", "find_files", "grep_files")
+ROFS_TOOL_ANNOTATIONS = {
+    "readOnlyHint": True,
+    "destructiveHint": False,
+    "idempotentHint": True,
+    "openWorldHint": False,
+}
+ROFS_READ_MAX_BYTES = 64 * 1024
+ROFS_MAX_READ_LINES = 2000
+ROFS_MAX_LIST_ENTRIES = 2000
+ROFS_MAX_FIND_RESULTS = 2000
+ROFS_MAX_GREP_MATCHES = 500
+ROFS_GREP_MAX_BYTES = 64 * 1024
+ROFS_GREP_RAW_CAP = 1024 * 1024
+ROFS_GREP_TIMEOUT = 15
+ROFS_FIND_TIMEOUT = 15
+ROFS_MAX_WALK_ENTRIES = 50000
+ROFS_LARGE_FILE_SCAN_LIMIT = 8 * 1024 * 1024
+ROFS_PYTHON_GREP_MAX_FILE_BYTES = 4 * 1024 * 1024
+CODEX_SANDBOX_PROBE_TIMEOUT = 10
+_CODEX_SANDBOX_PROBE_CACHE = {}
+_CODEX_SANDBOX_PROBE_INFLIGHT = {}
+_CODEX_SANDBOX_PROBE_LOCK = threading.Lock()
 RECENT = 86400  # seconds: older pings of other branches are not listed to the advisor
 # An error of a CLI that means the network is gone, not that the work is wrong.
 NETWORK_ERROR = re.compile(r"connection|network|reconnect|ECONN|ENOTFOUND|EAI_AGAIN|ETIMEDOUT|EHOSTUNREACH|"
@@ -157,6 +184,9 @@ AGY_ADVISOR_PROMPT = (
 AGY_DENY = ("write_file(*)", "command(*)", "mcp(*)")
 FILES_LIMIT = 20000  # characters of the file list attached to a ping for stateless advisors
 SKIPPED = ("node_modules", "__pycache__", "venv", "build", "dist", "target")  # not listed outside git
+ROFS_SKIP_DIRS = frozenset(SKIPPED) | frozenset({
+    ".git", ".hg", ".svn", ".venv", ".mypy_cache", ".pytest_cache", ".ruff_cache", ".tox", ".next",
+})
 
 # Prompt for a read-only Codex advisor (unlike Antigravity, Codex inspects files via read-only commands).
 CODEX_ADVISOR_PROMPT = (
@@ -174,6 +204,24 @@ CODEX_ADVISOR_PROMPT = (
     "Disagree plainly when the evidence supports it, and say what you could not check. Your "
     "reply goes to the worker, not to a human, and the worker decides what to do with it. "
     "Keep it short unless the question needs more."
+)
+
+# Prompt for a read-only Codex advisor running with shell tools disabled and the internal rofs MCP server.
+CODEX_ROFS_ADVISOR_PROMPT = (
+    "You are an independent read-only expert advisor for a coding agent (the worker). Shell "
+    "execution and image viewing are disabled in this run: do not try to run shell commands, "
+    "edit or write files, or access the network. Inspect the worker's checkout using only the "
+    "read-only `rofs` MCP tools (`read_file`, `grep_files`, `find_files`, `list_dir`): paths "
+    "may be relative to workdir or absolute paths inside workdir. No MCP resources are exposed; "
+    "do not call `read_mcp_resource` or any other MCP server or tool. Start no subagents, "
+    "swarms or scheduled tasks, and ask no other advisor. You have no memory of earlier pings. "
+    "Other independent advisors may answer the same ping in parallel and none of you see each "
+    "other's answers: give your own independent view. The worker's context is unverified: read "
+    "the code yourself before you answer. Lead with your verdict, then the reasons, with "
+    "file:line evidence. Name a place as path:line in plain text, without links. Disagree "
+    "plainly when the evidence supports it, and say what you could not check. Your reply goes "
+    "to the worker, not to a human, and the worker decides what to do with it. Keep it short "
+    "unless the question needs more."
 )
 
 SINGLE_CONTRACT = (
@@ -448,6 +496,124 @@ SUBAGENT_TOOLS = [  # listed only with PING_EXPERT_SUBAGENTS=on
     },
 ]
 
+ROFS_TOOLS = [
+    {
+        "name": "read_file",
+        "description": (
+            "Read UTF-8 text lines from a file inside the workspace root (or an allowed temporary "
+            "diff spill file) with 1-based line numbers and a 64 KiB response cap."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "path": {
+                    "type": "string",
+                    "description": "Path relative to workspace root, absolute path inside workspace root, "
+                    "or an allowed temporary diff spill file path.",
+                },
+                "start_line": {
+                    "type": "integer",
+                    "description": "1-based starting line number (default: 1).",
+                },
+                "max_lines": {
+                    "type": "integer",
+                    "description": "Maximum number of lines to return (default: 400, max: 2000).",
+                },
+            },
+            "required": ["path"],
+        },
+        "annotations": dict(ROFS_TOOL_ANNOTATIONS),
+    },
+    {
+        "name": "list_dir",
+        "description": (
+            "List directory entries inside the workspace root, sorted deterministically "
+            "(directories end with '/')."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "path": {
+                    "type": "string",
+                    "description": "Directory path relative to workspace root or absolute path inside it (default: '.').",
+                },
+                "max_entries": {
+                    "type": "integer",
+                    "description": "Maximum number of entries to return (default: 200, max: 2000).",
+                },
+            },
+        },
+        "annotations": dict(ROFS_TOOL_ANNOTATIONS),
+    },
+    {
+        "name": "find_files",
+        "description": (
+            "Find files matching a glob pattern (supports *, **, ?, [...], and {a,b}) inside the "
+            "workspace root (bounded walk; skips nested VCS/build/cache directories: "
+            "%s)." % ", ".join(sorted(ROFS_SKIP_DIRS))
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "pattern": {
+                    "type": "string",
+                    "description": "Glob pattern such as '*.py', '**/*.{py,ts}', or 'tests/test_*.py'.",
+                },
+                "path": {
+                    "type": "string",
+                    "description": "Directory relative to workspace root or absolute path inside it (default: '.').",
+                },
+                "max_results": {
+                    "type": "integer",
+                    "description": "Maximum number of matching file paths to return (default: 200, max: 2000).",
+                },
+            },
+            "required": ["pattern"],
+        },
+        "annotations": dict(ROFS_TOOL_ANNOTATIONS),
+    },
+    {
+        "name": "grep_files",
+        "description": (
+            "Search text files inside the workspace root for a regex or literal pattern and return "
+            "matching file:line:text results. Skips nested VCS/build/cache directories (%s); uses "
+            "ripgrep (which honors .gitignore on directory searches) when available, or a "
+            "pure-Python fallback that skips files larger than 4 MiB." % ", ".join(sorted(ROFS_SKIP_DIRS))
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "pattern": {
+                    "type": "string",
+                    "description": "Regular expression pattern (or literal string when literal=true).",
+                },
+                "path": {
+                    "type": "string",
+                    "description": "File or directory inside workspace root to search (default: '.').",
+                },
+                "glob": {
+                    "type": "string",
+                    "description": "Optional filename or path glob filter such as '*.py', '*.{py,ts}', or 'tests/*.py'.",
+                },
+                "ignore_case": {
+                    "type": "boolean",
+                    "description": "Case-insensitive search (default: false).",
+                },
+                "literal": {
+                    "type": "boolean",
+                    "description": "Treat pattern as a fixed literal string instead of a regex (default: false).",
+                },
+                "max_matches": {
+                    "type": "integer",
+                    "description": "Maximum number of matching lines to return (default: 100, max: 500).",
+                },
+            },
+            "required": ["pattern"],
+        },
+        "annotations": dict(ROFS_TOOL_ANNOTATIONS),
+    },
+]
+
 
 class AdvisorError(Exception):
     """An advisor could not be asked, or did not answer."""
@@ -517,6 +683,177 @@ def switch(name, default):
 def proactive():
     """Whether the worker is told to ping on its own at checkpoints."""
     return switch("PROACTIVE", "on")
+
+
+def codex_rofs_setting():
+    """Configured PING_EXPERT_CODEX_ROFS mode: 'auto', 'on', or 'off'."""
+    value = env("CODEX_ROFS", "auto").strip().lower()
+    if value == "auto":
+        return "auto"
+    if value in ("on", "1", "true", "yes"):
+        return "on"
+    if value in ("off", "0", "false", "no"):
+        return "off"
+    raise AdvisorError("PING_EXPERT_CODEX_ROFS must be auto, on, or off (got %r)" % value)
+
+
+def _resolve_codex_bin(codex_bin=None):
+    """Return (exec_path, cache_key) preserving symlink shim argv[0] identity while keying cache on target stat."""
+    raw = os.path.expanduser(codex_bin or env("CODEX_BIN", "codex"))
+    has_sep = os.path.sep in raw or (os.path.altsep and os.path.altsep in raw)
+    found = raw if has_sep else shutil.which(raw)
+    if not found or not os.path.exists(found):
+        return raw, None
+    abs_found = os.path.abspath(found)
+    exec_path = abs_found if has_sep else found
+    resolved = os.path.realpath(found)
+    try:
+        st = os.stat(resolved)
+        cache_key = (abs_found, resolved, st.st_mtime_ns, st.st_size)
+    except OSError:
+        cache_key = (abs_found, resolved, None, None)
+    return exec_path, cache_key
+
+
+def _is_codex_sandbox_usage_error(returncode, output):
+    """True when `codex sandbox` failed due to CLI argument/subcommand mismatch rather than sandbox failure."""
+    if returncode != 2:
+        return False
+    low = (output or "").lower()
+    return any(tok in low for tok in (
+        "unrecognized subcommand", "unexpected argument", "unknown flag",
+        "requires a subcommand", "usage:",
+    ))
+
+
+def codex_sandbox_broken(codex_bin=None):
+    """Probe once per Codex binary whether `codex sandbox` fails on this host (e.g. AppArmor bwrap)."""
+    exec_path, cache_key = _resolve_codex_bin(codex_bin=codex_bin)
+    if cache_key is None:
+        return False
+    with _CODEX_SANDBOX_PROBE_LOCK:
+        if cache_key in _CODEX_SANDBOX_PROBE_CACHE:
+            return _CODEX_SANDBOX_PROBE_CACHE[cache_key]
+        holder = _CODEX_SANDBOX_PROBE_INFLIGHT.get(cache_key)
+        if holder is None:
+            holder = {"event": threading.Event(), "broken": False}
+            _CODEX_SANDBOX_PROBE_INFLIGHT[cache_key] = holder
+            is_owner = True
+        else:
+            is_owner = False
+    if not is_owner:
+        holder["event"].wait()
+        return holder["broken"]
+
+    true_bin = shutil.which("true") or "/bin/true"
+    probe_env = advisor_child_env()
+    broken = False
+    cacheable = True
+    try:
+        with tempfile.TemporaryDirectory(prefix="ping-expert-probe-") as probe_cwd:
+            def run_probe(cmd):
+                return run_cli(cmd, "", probe_cwd, "Codex", env=probe_env, timeout=CODEX_SANDBOX_PROBE_TIMEOUT)
+
+            try:
+                code, stdout, stderr = run_probe([exec_path, "sandbox", "--", true_bin])
+                if code is None:
+                    broken = False
+                    cacheable = False
+                elif code == 0:
+                    broken = False
+                else:
+                    combined = (stderr or "") + "\n" + (stdout or "")
+                    if _is_codex_sandbox_usage_error(code, combined):
+                        if re.search(r"\blinux\b", combined) and "usage:" in combined.lower():
+                            r_code, r_out, r_err = run_probe([exec_path, "sandbox", "linux", "--", true_bin])
+                            if r_code is None:
+                                broken = False
+                                cacheable = False
+                            elif r_code == 0:
+                                broken = False
+                            else:
+                                retry_combined = (r_err or "") + "\n" + (r_out or "")
+                                broken = not _is_codex_sandbox_usage_error(r_code, retry_combined)
+                        else:
+                            broken = False
+                    else:
+                        broken = True
+            except AdvisorError:
+                if STOPPING.is_set():
+                    raise
+                broken = False
+                cacheable = False
+            except OSError:
+                broken = False
+                cacheable = False
+        holder["broken"] = broken
+        if cacheable:
+            with _CODEX_SANDBOX_PROBE_LOCK:
+                _CODEX_SANDBOX_PROBE_CACHE[cache_key] = broken
+        return broken
+    finally:
+        with _CODEX_SANDBOX_PROBE_LOCK:
+            if _CODEX_SANDBOX_PROBE_INFLIGHT.get(cache_key) is holder:
+                del _CODEX_SANDBOX_PROBE_INFLIGHT[cache_key]
+        holder["event"].set()
+
+
+def codex_use_rofs(codex_bin=None):
+    """Whether read-only Codex advisors should use the internal rofs MCP backend instead of shell commands."""
+    mode = codex_rofs_setting()
+    if mode == "on":
+        return True
+    if mode == "off":
+        return False
+    if not sys.platform.startswith("linux"):
+        return False
+    return codex_sandbox_broken(codex_bin=codex_bin)
+
+
+def codex_rofs_status(codex_bin=None):
+    """Human-readable status string for PING_EXPERT_CODEX_ROFS."""
+    mode = codex_rofs_setting()
+    if mode in ("on", "off"):
+        return mode
+    active = codex_use_rofs(codex_bin=codex_bin)
+    if active:
+        return "auto (on; sandbox probe failed)"
+    return "auto (off)"
+
+
+def toml_string(value):
+    """Encode a string as a TOML basic string, escaping quotes, backslashes, and control characters."""
+    escapes = {
+        "\\": "\\\\",
+        '"': '\\"',
+        "\b": "\\b",
+        "\t": "\\t",
+        "\n": "\\n",
+        "\f": "\\f",
+        "\r": "\\r",
+    }
+    out = ['"']
+    for ch in str(value):
+        if ch in escapes:
+            out.append(escapes[ch])
+        elif ord(ch) < 0x20 or ord(ch) == 0x7F:
+            out.append("\\u%04x" % ord(ch))
+        else:
+            out.append(ch)
+    out.append('"')
+    return "".join(out)
+
+
+def codex_rofs_mcp_config(workdir, spill_path=None):
+    """Build the inline TOML `-c mcp_servers=...` override for the internal read-only rofs MCP server."""
+    args = [os.path.abspath(__file__), "_rofs-mcp", "--root", workdir]
+    if spill_path:
+        args += ["--extra-file", spill_path]
+    args_toml = ", ".join(toml_string(arg) for arg in args)
+    tools_toml = ", ".join('%s={approval_mode="approve"}' % name for name in ROFS_TOOL_NAMES)
+    return "mcp_servers={rofs={command=%s, args=[%s], required=true, startup_timeout_sec=30, tools={%s}}}" % (
+        toml_string(sys.executable), args_toml, tools_toml,
+    )
 
 
 def ask_description():
@@ -2687,22 +3024,31 @@ def _mcp_result_non_empty(result):
     return False
 
 
-def codex_disallowed_item(kind, item):
+def codex_disallowed_item(kind, item, rofs=False):
     """Return a sanitized diagnostic label if a Codex advisor ThreadItem is disallowed, else None.
     Fails closed on any malformed or non-string fields without raising."""
     if not isinstance(item, dict):
         return "(unknown)"
     raw_type = item.get("type")
     what = raw_type if isinstance(raw_type, str) and raw_type else ""
-    if what in CODEX_ADVISOR_ALLOWED_ITEMS:
+    allowed_items = CODEX_ROFS_ADVISOR_ALLOWED_ITEMS if rofs else CODEX_ADVISOR_ALLOWED_ITEMS
+    if what in allowed_items:
         return None
     if what == "mcp_tool_call":
         server, tool, args = item.get("server"), item.get("tool"), item.get("arguments")
         s_clean, t_clean = _clean_diag_token(server), _clean_diag_token(tool)
         label = ("mcp_tool_call:%s/%s" % (s_clean or "?", t_clean or "?")
                  if (s_clean or t_clean) else "mcp_tool_call")
-        args_ok = args is None or (isinstance(args, dict) and not args.get("server"))
-        if server == "codex" and isinstance(tool, str) and tool in CODEX_ADVISOR_ALLOWED_MCP_TOOLS and args_ok:
+        if rofs and server == "rofs" and isinstance(tool, str) and tool in ROFS_TOOL_NAMES:
+            if args is None or isinstance(args, dict):
+                return None
+            return label
+        allowed_res_servers = ("codex", "rofs") if rofs else ("codex",)
+        args_ok = args is None or (
+            isinstance(args, dict)
+            and (args.get("server") in (None, "", "rofs") if rofs else not args.get("server"))
+        )
+        if server in allowed_res_servers and isinstance(tool, str) and tool in CODEX_ADVISOR_ALLOWED_MCP_TOOLS and args_ok:
             if kind == "item.completed" and _mcp_result_non_empty(item.get("result")):
                 return label + "(non-empty)"
             return None
@@ -2714,22 +3060,13 @@ def run_codex_advisor(model, effort, parts, diff_info, files_lines, workdir, hom
     """One answer of a Codex peer advisor: a fresh, read-only run of the Codex CLI."""
     fast = switch("CODEX_FAST", "on")
     limit, limit_name = advisor_timeout()
-    cmd = [
-        os.path.expanduser(env("CODEX_BIN", "codex")), "exec",
-        "--json", "--skip-git-repo-check",
-        "--ephemeral",
-        "--ignore-user-config",
-        "--ignore-rules",
-        "--disable", "apps",
-        "--disable", "plugins",
-        "--disable", "hooks",
-        "-c", "mcp_servers={}",
-        "--model", model,
-        "-s", "read-only",
-        "-c", 'approval_policy="never"',
-        "-c", 'web_search="disabled"',
-        "-c", 'model_reasoning_effort="%s"' % effort,
-    ] + (["-c", 'service_tier="fast"'] if fast else []) + ["-"]
+    codex_bin = os.path.expanduser(env("CODEX_BIN", "codex"))
+    probe_started = time.monotonic()
+    use_rofs = codex_use_rofs(codex_bin=codex_bin)
+    if limit:
+        probe_elapsed = time.monotonic() - probe_started
+        if probe_elapsed > 0.05:
+            limit = max(min(5, limit), limit - probe_elapsed)
     got = {"answer": "", "error": "", "failed": False, "disallowed": "", "proc": None}
 
     def started(proc):
@@ -2755,7 +3092,7 @@ def run_codex_advisor(model, effort, parts, diff_info, files_lines, workdir, hom
         elif kind == "error" and "reconnecting" not in str(event.get("message")).lower():
             got["error"] = str(event.get("message") or got["error"])
         elif kind in ("item.started", "item.updated", "item.completed"):
-            bad = codex_disallowed_item(kind, item)
+            bad = codex_disallowed_item(kind, item, rofs=use_rofs)
             if bad:
                 got["disallowed"] = bad
                 if got["proc"] and got["proc"].poll() is None:
@@ -2775,8 +3112,45 @@ def run_codex_advisor(model, effort, parts, diff_info, files_lines, workdir, hom
                 spill_path = write_spill_file(cwd, ping_id, diff_info["spill_text"], sweep=False)
             except OSError:
                 spill_path = None
+        cmd = [
+            codex_bin, "exec",
+            "--json", "--skip-git-repo-check",
+            "--ephemeral",
+            "--ignore-user-config",
+            "--ignore-rules",
+            "--disable", "apps",
+            "--disable", "plugins",
+            "--disable", "hooks",
+        ]
+        if use_rofs:
+            cmd += [
+                "--disable", "shell_tool",
+                "--disable", "unified_exec",
+                "--disable", "view_image",
+                "-c", codex_rofs_mcp_config(workdir, spill_path=spill_path),
+            ]
+        else:
+            cmd += ["-c", "mcp_servers={}"]
+        cmd += [
+            "--model", model,
+            "-s", "read-only",
+            "-c", 'approval_policy="never"',
+            "-c", 'web_search="disabled"',
+            "-c", 'model_reasoning_effort="%s"' % effort,
+        ] + (["-c", 'service_tier="fast"'] if fast else []) + ["-"]
+
+        if use_rofs:
+            prompt_head = [CODEX_ROFS_ADVISOR_PROMPT]
+            if spill_path:
+                prompt_head.append(
+                    "The truncated full-diff spill file is also readable via `rofs` `read_file` at: %s"
+                    % spill_path
+                )
+            prompt_head.append("")
+        else:
+            prompt_head = [CODEX_ADVISOR_PROMPT, ""]
         prompt = "\n".join(
-            [CODEX_ADVISOR_PROMPT, ""] + parts + diff_parts(diff_info, spill_path) + files_lines
+            prompt_head + parts + diff_parts(diff_info, spill_path) + files_lines
         ) + "\n"
         code, stdout, stderr = run_cli(cmd, prompt, cwd, "Codex",
                                        env=advisor_child_env({"GIT_OPTIONAL_LOCKS": "0"}),
@@ -3351,6 +3725,7 @@ def format_status(workdir, caller_model=None):
     subagents = subagent_settings() if subagents_enabled() else None
     checkpoints = proactive()
     codex_fast = switch("CODEX_FAST", "on")
+    codex_rofs_setting()  # validate even when no codex advisor is active
 
     lines = [
         "scope:      %s" % scope,
@@ -3373,6 +3748,7 @@ def format_status(workdir, caller_model=None):
             lines.append("skipped:    %s (same model family)" % ", ".join(skipped))
     if any(entry["backend"] == "codex" for entry in panel):
         lines.append("codex fast: %s" % ("on" if codex_fast else "off"))
+        lines.append("codex rofs: %s" % codex_rofs_status())
     if any(entry["backend"] == "claude" for entry in panel):
         lines.append("tools:      %s" % tools)
     lines.append("proactive:  %s" % ("on" if checkpoints else "off"))
@@ -3394,22 +3770,122 @@ def format_status(workdir, caller_model=None):
     return "\n".join(lines)
 
 
-class Server:
-    """MCP over stdio: one JSON-RPC message per line."""
+class RofsError(Exception):
+    """A read-only filesystem tool request was invalid or refused."""
 
-    def __init__(self):
-        self.thread = env("THREAD", uuid.uuid4().hex[:4])
-        self.subagents = subagents_enabled()
-        self.tools = [dict(TOOLS[0], description=ask_description())] + TOOLS[1:] + (
-            SUBAGENT_TOOLS if self.subagents else [])
-        self.jobs = {}
-        self.last = {}  # the newest job of each kind, by the tool that waits for it
+
+def _sanitize_utf8(text):
+    """Replace any lone surrogates (e.g. non-UTF-8 Linux filenames) so UTF-8 encoding and JSON never fail."""
+    return str(text).encode("utf-8", errors="replace").decode("utf-8")
+
+
+def _decode_utf8_prefix_replace(raw_bytes):
+    """Decode raw_bytes as UTF-8 with errors='replace', trimming an incomplete trailing multi-byte UTF-8 sequence."""
+    trimmed = raw_bytes
+    for back in range(1, min(4, len(raw_bytes)) + 1):
+        b = raw_bytes[-back]
+        if (b & 0xC0) == 0x80:
+            continue
+        if b >= 0xC0:
+            expected = 2 if b < 0xE0 else (3 if b < 0xF0 else (4 if b < 0xF8 else 0))
+            if expected > back:
+                trimmed = raw_bytes[:-back]
+        break
+    return trimmed.decode("utf-8", errors="replace")
+
+
+def _normalize_glob_pattern(pattern):
+    pat = str(pattern).replace("\\", "/")
+    pat = re.sub(r"/+", "/", pat)
+    while pat.startswith("./") or pat.startswith("/"):
+        pat = pat[2:] if pat.startswith("./") else pat[1:]
+    pat = re.sub(r"(?:^|(?<=/))\*\*(?:/\*\*)+(?=/|$)", "**", pat)
+    return pat
+
+
+def _glob_fragment_to_regex(pat, allow_braces=True):
+    i, n = 0, len(pat)
+    out = []
+    while i < n:
+        ch = pat[i]
+        if ch == "*":
+            if i + 1 < n and pat[i + 1] == "*":
+                while i + 1 < n and pat[i + 1] == "*":
+                    i += 1
+                if i + 1 < n and pat[i + 1] == "/":
+                    out.append("(?:.+/)?")
+                    i += 2
+                    continue
+                out.append(".*")
+            else:
+                out.append("[^/]*")
+            i += 1
+        elif ch == "?":
+            out.append("[^/]")
+            i += 1
+        elif ch == "[":
+            j = i + 1
+            if j < n and pat[j] in ("!", "^"):
+                j += 1
+            if j < n and pat[j] == "]":
+                j += 1
+            while j < n and pat[j] != "]":
+                j += 1
+            if j >= n:
+                out.append(re.escape("["))
+                i += 1
+            else:
+                body = pat[i + 1:j]
+                if body and body[0] == "!":
+                    body = "^" + body[1:]
+                body = body.replace("\\", "\\\\")
+                out.append("[%s]" % body)
+                i = j + 1
+        elif allow_braces and ch == "{":
+            j = pat.find("}", i + 1)
+            if j != -1 and "{" not in pat[i + 1:j] and "," in pat[i + 1:j]:
+                alts = pat[i + 1:j].split(",")
+                out.append("(?:%s)" % "|".join(_glob_fragment_to_regex(a, allow_braces=False) for a in alts))
+                i = j + 1
+            else:
+                out.append(re.escape("{"))
+                i += 1
+        else:
+            out.append(re.escape(ch))
+            i += 1
+    return "".join(out)
+
+
+def _compile_glob(pattern):
+    """Compile a POSIX-style glob pattern (supporting **, *, ?, [...], and non-nested {a,b}) into (has_slash, regex)."""
+    pat = _normalize_glob_pattern(pattern)
+    has_slash = "/" in pat
+    regex_str = "^" + _glob_fragment_to_regex(pat, allow_braces=True) + "$"
+    try:
+        return has_slash, re.compile(regex_str)
+    except re.error as e:
+        raise RofsError("Invalid glob pattern %r: %s" % (_sanitize_utf8(pattern), e))
+
+
+class StdioMcpServer:
+    """Shared MCP over stdio JSON-RPC 2.0 framing (one JSON-RPC message per line)."""
+
+    server_name = "ping-expert"
+
+    def __init__(self, tools):
+        self.tools = tools
         self.out_lock = threading.Lock()
+
+    def initialize_instructions(self):
+        return None
 
     def send(self, message):
         with self.out_lock:
-            sys.stdout.write(json.dumps(message) + "\n")
-            sys.stdout.flush()
+            try:
+                sys.stdout.write(json.dumps(message) + "\n")
+                sys.stdout.flush()
+            except BrokenPipeError:
+                return
 
     def serve(self):
         for raw in sys.stdin.buffer:
@@ -3427,23 +3903,36 @@ class Server:
     def handle(self, message):
         if not isinstance(message, dict) or "method" not in message or message.get("id") is None:
             return  # notifications and responses need no reply
-        request_id, method, params = message["id"], message["method"], message.get("params") or {}
+        request_id, method, params = message["id"], message["method"], message.get("params")
+        if not isinstance(params, dict):
+            params = {}
         try:
             if method == "initialize":
                 wanted = params.get("protocolVersion")
                 result = {
                     "protocolVersion": wanted if wanted in PROTOCOL_VERSIONS else PROTOCOL_VERSIONS[0],
                     "capabilities": {"tools": {}},
-                    "serverInfo": {"name": "ping-expert", "version": __version__},
-                    "instructions": ask_description() + (
-                        "\n\n" + SUBAGENT_DESCRIPTION if self.subagents else ""),
+                    "serverInfo": {"name": self.server_name, "version": __version__},
                 }
+                instructions = self.initialize_instructions()
+                if instructions is not None:
+                    result["instructions"] = instructions
             elif method == "ping":
                 result = {}
             elif method == "tools/list":
                 result = {"tools": self.tools}
             elif method == "tools/call":
-                text, failed = self.call_tool(params.get("name"), params.get("arguments") or {})
+                raw_args = params.get("arguments")
+                if raw_args is None:
+                    raw_args = {}
+                elif not isinstance(raw_args, dict):
+                    self.send({
+                        "jsonrpc": "2.0", "id": request_id,
+                        "result": {"content": [{"type": "text", "text": "Tool arguments must be a JSON object."}],
+                                   "isError": True},
+                    })
+                    return
+                text, failed = self.call_tool(params.get("name"), raw_args)
                 result = {"content": [{"type": "text", "text": text}], "isError": failed}
             else:
                 self.send({"jsonrpc": "2.0", "id": request_id,
@@ -3453,6 +3942,800 @@ class Server:
             self.send({"jsonrpc": "2.0", "id": request_id, "error": {"code": -32603, "message": str(e)}})
             return
         self.send({"jsonrpc": "2.0", "id": request_id, "result": result})
+
+    def call_tool(self, name, args):
+        raise ValueError("Unknown tool: %s" % name)
+
+
+class RofsServer(StdioMcpServer):
+    """Strictly read-only filesystem MCP server confined to a canonical workspace root and optional extra files."""
+
+    server_name = "ping-expert-rofs"
+
+    def __init__(self, root, extra_files=()):
+        if not isinstance(root, str) or not root.strip():
+            raise AdvisorError("rofs --root must be a non-empty directory path.")
+        canonical_root = os.path.realpath(root)
+        if not os.path.isdir(canonical_root):
+            raise AdvisorError("rofs root is not a directory: %s" % canonical_root)
+        self.root = canonical_root
+        extras = []
+        for path in extra_files or ():
+            if isinstance(path, str) and path.strip():
+                extras.append(os.path.realpath(path))
+        self.extra_files = frozenset(extras)
+        self._procs_lock = threading.Lock()
+        self._active_procs = set()
+        self._closing = False
+        super().__init__(ROFS_TOOLS)
+
+    @staticmethod
+    def _kill_proc(proc):
+        try:
+            if proc.poll() is None:
+                proc.kill()
+        except OSError:
+            pass
+
+    def serve(self):
+        try:
+            super().serve()
+        finally:
+            with self._procs_lock:
+                self._closing = True
+                live = list(self._active_procs)
+            for proc in live:
+                self._kill_proc(proc)
+
+    def _is_within_root(self, real_path):
+        try:
+            return os.path.commonpath([self.root, real_path]) == self.root
+        except ValueError:
+            return False
+
+    def _resolve_path(self, raw_path, allow_extra=False, default_dot=False):
+        if raw_path is None:
+            if default_dot:
+                raw_path = "."
+            else:
+                raise RofsError("path is required.")
+        if not isinstance(raw_path, str):
+            raise RofsError("path must be a string.")
+        if "\x00" in raw_path:
+            raise RofsError("path contains a NUL byte.")
+        if not raw_path:
+            if default_dot:
+                raw_path = "."
+            else:
+                raise RofsError("path must be non-empty.")
+        candidate = os.path.join(self.root, raw_path)
+        resolved = os.path.realpath(candidate)
+        if self._is_within_root(resolved):
+            return resolved
+        if allow_extra and resolved in self.extra_files:
+            return resolved
+        raise RofsError("Path is outside the allowed workspace root: %s" % _sanitize_utf8(raw_path))
+
+    def _display_path(self, resolved):
+        if self._is_within_root(resolved):
+            rel = os.path.relpath(resolved, self.root).replace(os.sep, "/")
+            return "." if rel == "." else _sanitize_utf8(rel)
+        return _sanitize_utf8(resolved)
+
+    @staticmethod
+    def _parse_int(value, name, default, minimum, maximum):
+        if value is None:
+            return default
+        if not isinstance(value, int) or isinstance(value, bool):
+            raise RofsError("%s must be an integer." % name)
+        if value < minimum:
+            raise RofsError("%s must be >= %d (got %d)." % (name, minimum, value))
+        return min(value, maximum)
+
+    @staticmethod
+    def _parse_bool(value, name, default=False):
+        if value is None:
+            return default
+        if not isinstance(value, bool):
+            raise RofsError("%s must be a boolean." % name)
+        return value
+
+    def call_tool(self, name, args):
+        try:
+            if name == "read_file":
+                return _sanitize_utf8(self._read_file(args)), False
+            if name == "list_dir":
+                return _sanitize_utf8(self._list_dir(args)), False
+            if name == "find_files":
+                return _sanitize_utf8(self._find_files(args)), False
+            if name == "grep_files":
+                return _sanitize_utf8(self._grep_files(args)), False
+            return _sanitize_utf8("Unknown tool: %s" % name), True
+        except RofsError as e:
+            return _sanitize_utf8(str(e)), True
+        except OSError as e:
+            return _sanitize_utf8("Filesystem error: %s" % e), True
+
+    @staticmethod
+    def _open_regular_ro(resolved, display):
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+        try:
+            fd = os.open(resolved, flags)
+        except OSError as e:
+            raise RofsError("Cannot open file %s: %s" % (display, e))
+        try:
+            fst = os.fstat(fd)
+            if not stat.S_ISREG(fst.st_mode):
+                raise RofsError("Path is not a regular file: %s" % display)
+            return os.fdopen(fd, "rb"), fst.st_size
+        except BaseException:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+            raise
+
+    def _read_file(self, args):
+        raw_path = args.get("path")
+        resolved = self._resolve_path(raw_path, allow_extra=True, default_dot=False)
+        start_line = self._parse_int(args.get("start_line"), "start_line", 1, 1, 10000000)
+        max_lines = self._parse_int(args.get("max_lines"), "max_lines", 400, 1, ROFS_MAX_READ_LINES)
+        safe_raw = _sanitize_utf8(raw_path)
+        try:
+            st = os.stat(resolved)
+        except FileNotFoundError:
+            raise RofsError("File not found: %s" % safe_raw)
+        if stat.S_ISDIR(st.st_mode):
+            raise RofsError("Path is a directory, not a file: %s" % safe_raw)
+        if not stat.S_ISREG(st.st_mode):
+            raise RofsError("Path is not a regular file: %s" % safe_raw)
+
+        display = self._display_path(resolved)
+        handle, file_size = self._open_regular_ro(resolved, display)
+        chunk_size = 65536
+        with handle as f:
+            if file_size == 0:
+                return "path: %s | lines: 0-0 | total_lines: 0 | truncated: false\n\n(empty file)" % display
+            sample = f.read(8192)
+            if b"\x00" in sample:
+                raise RofsError("Binary file cannot be read: %s" % display)
+            f.seek(0)
+
+            # Phase 1: skip lines < start_line in O(N) time and O(1) memory via integer chunk offset
+            line_no = 1
+            eof_reached = False
+            chunk = b""
+            pos = 0
+            had_trailing_bytes = False
+            while line_no < start_line:
+                if pos >= len(chunk):
+                    chunk = f.read(chunk_size)
+                    pos = 0
+                    if not chunk:
+                        eof_reached = True
+                        break
+                    if b"\x00" in chunk:
+                        raise RofsError("Binary file cannot be read: %s" % display)
+                nl = chunk.find(b"\n", pos)
+                if nl == -1:
+                    had_trailing_bytes = True
+                    pos = len(chunk)
+                    continue
+                had_trailing_bytes = False
+                pos = nl + 1
+                line_no += 1
+
+            # Phase 2: stream up to max_lines within ROFS_READ_MAX_BYTES without quadratic re-slicing
+            collected = []
+            collected_bytes = 0
+            truncated = False
+            in_partial_line = False
+            unemitted_consumed_lines = 0
+
+            if not eof_reached:
+                while len(collected) < max_lines:
+                    prefix = "%d: " % line_no
+                    prefix_bytes = len(prefix.encode("utf-8"))
+                    line_parts = []
+                    line_len = 0
+                    has_newline = False
+                    exceeded_single = False
+
+                    while True:
+                        if pos >= len(chunk):
+                            chunk = f.read(chunk_size)
+                            pos = 0
+                            if not chunk:
+                                eof_reached = True
+                                break
+                            if b"\x00" in chunk:
+                                raise RofsError("Binary file cannot be read: %s" % display)
+                        nl = chunk.find(b"\n", pos)
+                        if nl != -1:
+                            seg = chunk[pos:nl]
+                            take_limit = (ROFS_READ_MAX_BYTES + 1) - line_len
+                            if len(seg) > take_limit:
+                                line_parts.append(seg[:take_limit])
+                                line_len += take_limit
+                                pos += take_limit
+                                exceeded_single = True
+                                break
+                            line_parts.append(seg)
+                            line_len += len(seg)
+                            pos = nl + 1
+                            has_newline = True
+                            break
+                        seg = chunk[pos:]
+                        take_limit = (ROFS_READ_MAX_BYTES + 1) - line_len
+                        if len(seg) > take_limit:
+                            line_parts.append(seg[:take_limit])
+                            line_len += take_limit
+                            pos += take_limit
+                            exceeded_single = True
+                            break
+                        line_parts.append(seg)
+                        line_len += len(seg)
+                        pos = len(chunk)
+
+                    if not line_parts and not has_newline and eof_reached:
+                        break
+
+                    raw_line = b"".join(line_parts)
+                    if b"\x00" in raw_line:
+                        raise RofsError("Binary file cannot be read: %s" % display)
+                    decoded = None if exceeded_single else raw_line.decode("utf-8", errors="replace")
+                    if decoded is not None and decoded.endswith("\r"):
+                        decoded = decoded[:-1]
+                    rendered_line_bytes = (
+                        ROFS_READ_MAX_BYTES + 1 if exceeded_single
+                        else prefix_bytes + len(decoded.encode("utf-8")) + 1
+                    )
+
+                    if collected and (exceeded_single or collected_bytes + rendered_line_bytes > ROFS_READ_MAX_BYTES):
+                        truncated = True
+                        unemitted_consumed_lines = 1
+                        in_partial_line = (not has_newline) and (not eof_reached)
+                        break
+
+                    if not collected and (exceeded_single or rendered_line_bytes > ROFS_READ_MAX_BYTES):
+                        suffix = " ...[line truncated at 64 KiB cap]"
+                        budget = max(1, ROFS_READ_MAX_BYTES - prefix_bytes - len(suffix) - 1)
+                        text = _decode_utf8_prefix_replace(raw_line[:budget])
+                        if text.endswith("\r"):
+                            text = text[:-1]
+                        if len(text.encode("utf-8")) > budget:
+                            text = _decode_utf8_prefix_replace(text.encode("utf-8")[:budget])
+                        collected.append((line_no, text + suffix))
+                        collected_bytes += prefix_bytes + len(text.encode("utf-8")) + len(suffix) + 1
+                        truncated = True
+                        line_no += 1
+                        in_partial_line = (not has_newline) and (not eof_reached)
+                        break
+
+                    collected.append((line_no, decoded))
+                    collected_bytes += rendered_line_bytes
+                    line_no += 1
+                    if not has_newline and eof_reached:
+                        break
+
+            # Determine whether additional content remains after the returned slice
+            if collected and not truncated:
+                if pos < len(chunk):
+                    truncated = True
+                elif not eof_reached:
+                    next_chunk = f.read(chunk_size)
+                    if next_chunk:
+                        chunk = next_chunk
+                        pos = 0
+                        truncated = True
+                    else:
+                        eof_reached = True
+
+            # Count exact total_lines for files within the scan cap (or already at EOF)
+            lines_accounted = (line_no - 1) + unemitted_consumed_lines
+            if not collected and eof_reached:
+                total_lines_str = str(line_no if had_trailing_bytes else line_no - 1)
+            elif eof_reached and pos >= len(chunk):
+                total_lines_str = str(lines_accounted)
+            elif file_size <= ROFS_LARGE_FILE_SCAN_LIMIT:
+                rem = chunk[pos:]
+                newlines = rem.count(b"\n")
+                last_byte = rem[-1:] if rem else b""
+                while True:
+                    tail = f.read(chunk_size)
+                    if not tail:
+                        break
+                    newlines += tail.count(b"\n")
+                    last_byte = tail[-1:]
+                if in_partial_line:
+                    extra = 0 if newlines == 0 else (newlines - (1 if last_byte == b"\n" else 0))
+                else:
+                    extra = newlines + (0 if (not last_byte or last_byte == b"\n") else 1)
+                total_lines_str = str(lines_accounted + extra)
+            else:
+                total_lines_str = "unknown (>8 MiB)"
+
+        if not collected:
+            return "path: %s | lines: (none; start_line=%d exceeds total_lines=%s) | total_lines: %s | truncated: false" % (
+                display, start_line, total_lines_str, total_lines_str,
+            )
+        end_line = collected[-1][0]
+        header = "path: %s | lines: %d-%d | total_lines: %s | truncated: %s" % (
+            display, collected[0][0], end_line, total_lines_str, "true" if truncated else "false",
+        )
+        body = "\n".join("%d: %s" % (num, text) for num, text in collected)
+        return header + "\n\n" + body
+
+    def _list_dir(self, args):
+        raw_path = args.get("path")
+        resolved = self._resolve_path(raw_path, allow_extra=False, default_dot=True)
+        max_entries = self._parse_int(args.get("max_entries"), "max_entries", 200, 1, ROFS_MAX_LIST_ENTRIES)
+        safe_raw = _sanitize_utf8(raw_path or ".")
+        if not os.path.exists(resolved):
+            raise RofsError("Directory not found: %s" % safe_raw)
+        if not os.path.isdir(resolved):
+            raise RofsError("Path is not a directory: %s" % safe_raw)
+
+        entries = []
+        seen = 0
+        scan_limit_hit = False
+        with os.scandir(resolved) as it:
+            for entry in it:
+                seen += 1
+                if seen > ROFS_MAX_WALK_ENTRIES:
+                    scan_limit_hit = True
+                    break
+                name = _sanitize_utf8(entry.name)
+                if entry.is_symlink():
+                    target = os.path.realpath(entry.path)
+                    if not self._is_within_root(target):
+                        continue  # never follow or leak targets outside workspace root
+                    is_dir = os.path.isdir(target)
+                else:
+                    is_dir = entry.is_dir(follow_symlinks=False)
+                entries.append(name + "/" if is_dir else name)
+        entries.sort()
+        total = len(entries)
+        truncated = scan_limit_hit or (total > max_entries)
+        shown = entries[:max_entries]
+        display = self._display_path(resolved)
+        total_label = "%d+" % total if scan_limit_hit else str(total)
+        note = " (scan limit reached)" if scan_limit_hit else ""
+        header = "path: %s | entries: %d/%s | truncated: %s%s" % (
+            display, len(shown), total_label, "true" if truncated else "false", note,
+        )
+        if not shown:
+            return header + "\n\n(empty directory)"
+        return header + "\n\n" + "\n".join(shown)
+
+    def _find_files(self, args):
+        pattern = args.get("pattern")
+        if not isinstance(pattern, str) or not pattern or "\x00" in pattern:
+            raise RofsError("find_files requires a non-empty string 'pattern'.")
+        raw_path = args.get("path")
+        resolved = self._resolve_path(raw_path, allow_extra=False, default_dot=True)
+        max_results = self._parse_int(args.get("max_results"), "max_results", 200, 1, ROFS_MAX_FIND_RESULTS)
+        safe_raw = _sanitize_utf8(raw_path or ".")
+        if not os.path.exists(resolved):
+            raise RofsError("Directory not found: %s" % safe_raw)
+        if not os.path.isdir(resolved):
+            raise RofsError("Path is not a directory: %s" % safe_raw)
+
+        has_slash, rx = _compile_glob(pattern)
+        deadline = time.monotonic() + ROFS_FIND_TIMEOUT
+        matches = []
+        truncated = False
+        walk_limit_hit = False
+        timed_out = False
+        visited = 0
+
+        for folder, dirnames, filenames in os.walk(resolved, topdown=True, followlinks=False):
+            if time.monotonic() > deadline:
+                timed_out = True
+                truncated = True
+                break
+            kept_dirs = []
+            for d in sorted(dirnames):
+                visited += 1
+                if visited > ROFS_MAX_WALK_ENTRIES:
+                    walk_limit_hit = True
+                    truncated = True
+                    break
+                if visited & 255 == 0 and time.monotonic() > deadline:
+                    timed_out = True
+                    truncated = True
+                    break
+                if d in ROFS_SKIP_DIRS:
+                    continue
+                d_full = os.path.join(folder, d)
+                if os.path.islink(d_full):
+                    continue
+                kept_dirs.append(d)
+            dirnames[:] = [] if truncated else kept_dirs
+            if truncated:
+                break
+            for name in sorted(filenames):
+                visited += 1
+                if visited > ROFS_MAX_WALK_ENTRIES:
+                    walk_limit_hit = True
+                    truncated = True
+                    break
+                if visited & 255 == 0 and time.monotonic() > deadline:
+                    timed_out = True
+                    truncated = True
+                    break
+                full = os.path.join(folder, name)
+                if os.path.islink(full):
+                    real = os.path.realpath(full)
+                    if not self._is_within_root(real):
+                        continue
+                rel_to_start = _sanitize_utf8(os.path.relpath(full, resolved).replace(os.sep, "/"))
+                rel_to_root = _sanitize_utf8(os.path.relpath(full, self.root).replace(os.sep, "/"))
+                safe_name = _sanitize_utf8(name)
+                target_str = rel_to_start if has_slash else safe_name
+                if rx.match(target_str) or (has_slash and rx.match(rel_to_root)):
+                    if len(matches) >= max_results:
+                        truncated = True
+                        break
+                    matches.append(rel_to_root)
+            if truncated:
+                break
+
+        display = self._display_path(resolved)
+        note = " (timed out)" if timed_out else (" (walk limit reached)" if walk_limit_hit else "")
+        header = "path: %s | pattern: %s | matches: %d | truncated: %s%s" % (
+            display, _sanitize_utf8(pattern), len(matches), "true" if truncated else "false", note,
+        )
+        if not matches:
+            return header + "\n\n(no matching files)"
+        return header + "\n\n" + "\n".join(matches)
+
+    def _grep_files(self, args):
+        pattern = args.get("pattern")
+        if not isinstance(pattern, str) or not pattern or "\x00" in pattern:
+            raise RofsError("grep_files requires a non-empty string 'pattern'.")
+        raw_path = args.get("path")
+        resolved = self._resolve_path(raw_path, allow_extra=False, default_dot=True)
+        glob_pat = args.get("glob")
+        if glob_pat is not None:
+            if not isinstance(glob_pat, str) or "\x00" in glob_pat:
+                raise RofsError("glob must be a string.")
+            glob_pat = glob_pat.strip() or None
+        ignore_case = self._parse_bool(args.get("ignore_case"), "ignore_case", default=False)
+        literal = self._parse_bool(args.get("literal"), "literal", default=False)
+        max_matches = self._parse_int(args.get("max_matches"), "max_matches", 100, 1, ROFS_MAX_GREP_MATCHES)
+        safe_raw = _sanitize_utf8(raw_path or ".")
+        try:
+            st = os.stat(resolved)
+        except FileNotFoundError:
+            raise RofsError("Path not found: %s" % safe_raw)
+        if not (stat.S_ISREG(st.st_mode) or stat.S_ISDIR(st.st_mode)):
+            raise RofsError("Path is not a regular file or directory: %s" % safe_raw)
+
+        rg_bin = shutil.which("rg")
+        if rg_bin and self._is_within_root(os.path.realpath(rg_bin)):
+            rg_bin = None
+        if rg_bin:
+            matches, truncated, note = self._grep_files_rg(
+                rg_bin, resolved, pattern, glob_pat, ignore_case, literal, max_matches,
+            )
+        else:
+            matches, truncated, note = self._grep_files_python(
+                resolved, pattern, glob_pat, ignore_case, literal, max_matches,
+            )
+
+        display = self._display_path(resolved)
+        header = "path: %s | matches: %d | truncated: %s%s" % (
+            display, len(matches), "true" if truncated else "false", note,
+        )
+        if not matches:
+            return header + "\n\n(no matches)"
+        return header + "\n\n" + "\n".join(matches)
+
+    def _grep_files_rg(self, rg_bin, resolved, pattern, glob_pat, ignore_case, literal, max_matches):
+        cmd = [
+            rg_bin,
+            "--no-config",
+            "--no-follow",
+            "--hidden",
+            "--no-messages",
+            "--threads", "4",
+            "--color", "never",
+            "--no-heading",
+            "--with-filename",
+            "--line-number",
+            "--null",
+            "--max-columns", "500",
+            "--max-columns-preview",
+        ]
+        if ignore_case:
+            cmd.append("--ignore-case")
+        if literal:
+            cmd.append("--fixed-strings")
+        if glob_pat:
+            cmd.append("--glob=%s" % glob_pat)
+        if os.path.isdir(resolved):
+            for skip_dir in sorted(ROFS_SKIP_DIRS):
+                cmd.append("--glob=!%s/" % skip_dir)
+        rel_target = os.path.relpath(resolved, self.root)
+        if rel_target != "." and rel_target.startswith("-"):
+            rel_target = os.path.join(".", rel_target)
+        cmd += ["--", pattern, rel_target]
+
+        rg_env = {k: v for k, v in os.environ.items() if k != "RIPGREP_CONFIG_PATH"}
+        try:
+            proc = subprocess.Popen(
+                cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                cwd=self.root, env=rg_env,
+            )
+        except OSError:
+            return self._grep_files_python(resolved, pattern, glob_pat, ignore_case, literal, max_matches)
+
+        with self._procs_lock:
+            if self._closing:
+                self._kill_proc(proc)
+                try:
+                    proc.stdout.close()
+                    proc.stderr.close()
+                except OSError:
+                    pass
+                proc.wait()
+                return [], True, " (server shutting down)"
+            self._active_procs.add(proc)
+
+        timed_out = threading.Event()
+
+        def expire():
+            timed_out.set()
+            self._kill_proc(proc)
+
+        timer = threading.Timer(ROFS_GREP_TIMEOUT, expire)
+        timer.daemon = True
+        timer.start()
+
+        err_chunks = []
+        err_kept = 0
+
+        def drain_stderr():
+            nonlocal err_kept
+            try:
+                while True:
+                    chunk = proc.stderr.read(4096)
+                    if not chunk:
+                        break
+                    if err_kept < 8192:
+                        take = chunk[:8192 - err_kept]
+                        err_chunks.append(take)
+                        err_kept += len(take)
+            except OSError:
+                pass
+
+        err_thread = threading.Thread(target=drain_stderr, daemon=True)
+        err_thread.start()
+
+        matches = []
+        out_bytes = 0
+        raw_read = 0
+        truncated = False
+        stopped_early = False
+        buf = b""
+
+        def process_line(raw_line):
+            nonlocal out_bytes, truncated, stopped_early
+            if b"\x00" not in raw_line:
+                return False
+            raw_file, raw_rest = raw_line.split(b"\x00", 1)
+            file_str = raw_file.decode("utf-8", errors="replace")
+            real_file = os.path.realpath(os.path.join(self.root, file_str))
+            if not self._is_within_root(real_file):
+                return False
+            rel = _sanitize_utf8(os.path.relpath(real_file, self.root).replace(os.sep, "/"))
+            rest_str = raw_rest.decode("utf-8", errors="replace").rstrip("\r")
+            formatted = "%s:%s" % (rel, rest_str)
+            fmt_bytes = len(formatted.encode("utf-8")) + 1
+            if len(matches) >= max_matches or (matches and out_bytes + fmt_bytes > ROFS_GREP_MAX_BYTES):
+                truncated = True
+                stopped_early = True
+                return True
+            if not matches and fmt_bytes > ROFS_GREP_MAX_BYTES:
+                formatted = formatted[:ROFS_GREP_MAX_BYTES]
+                matches.append(formatted)
+                truncated = True
+                stopped_early = True
+                return True
+            matches.append(formatted)
+            out_bytes += fmt_bytes
+            return False
+
+        try:
+            while True:
+                chunk = proc.stdout.read(16384)
+                if not chunk:
+                    break
+                raw_read += len(chunk)
+                buf += chunk
+                while b"\n" in buf:
+                    raw_line, buf = buf.split(b"\n", 1)
+                    if process_line(raw_line):
+                        self._kill_proc(proc)
+                        break
+                if stopped_early:
+                    break
+                if raw_read >= ROFS_GREP_RAW_CAP:
+                    truncated = True
+                    stopped_early = True
+                    self._kill_proc(proc)
+                    break
+            if not stopped_early and buf:
+                process_line(buf)
+        except OSError:
+            pass
+        finally:
+            timer.cancel()
+            try:
+                proc.stdout.close()
+            except OSError:
+                pass
+            try:
+                code = proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                self._kill_proc(proc)
+                code = proc.wait()
+            err_thread.join(2)
+            try:
+                proc.stderr.close()
+            except OSError:
+                pass
+            with self._procs_lock:
+                self._active_procs.discard(proc)
+
+        if timed_out.is_set():
+            if matches:
+                return matches, True, " (timed out)"
+            raise RofsError("grep_files timed out after %ds." % ROFS_GREP_TIMEOUT)
+        if not stopped_early and code not in (0, 1):
+            err_text = b"".join(err_chunks).decode("utf-8", errors="replace").strip()
+            if code == 2 and not err_text:
+                return matches, truncated, " (some paths could not be read)"
+            raise RofsError("grep_files failed: %s" % (err_text or ("rg exited %d" % code))[:500])
+        return matches, truncated, ""
+
+    def _grep_files_python(self, resolved, pattern, glob_pat, ignore_case, literal, max_matches):
+        flags = re.IGNORECASE if ignore_case else 0
+        try:
+            rx = re.compile(re.escape(pattern) if literal else pattern, flags)
+        except re.error as e:
+            raise RofsError("Invalid regex pattern: %s" % e)
+
+        glob_compiled = _compile_glob(glob_pat) if glob_pat else None
+        deadline = time.monotonic() + ROFS_GREP_TIMEOUT
+        matches = []
+        out_bytes = 0
+        truncated = False
+        timed_out = False
+        walk_limit_hit = False
+        skipped_large = 0
+        visited = 0
+
+        def search_one_file(full_path):
+            nonlocal out_bytes, truncated, timed_out, skipped_large
+            real = os.path.realpath(full_path)
+            if not self._is_within_root(real):
+                return
+            try:
+                st = os.stat(real)
+            except OSError:
+                return
+            if not stat.S_ISREG(st.st_mode) or st.st_size == 0:
+                return
+            if st.st_size > ROFS_PYTHON_GREP_MAX_FILE_BYTES:
+                skipped_large += 1
+                return
+            rel = _sanitize_utf8(os.path.relpath(real, self.root).replace(os.sep, "/"))
+            if glob_compiled is not None:
+                has_slash, glob_rx = glob_compiled
+                rel_start = _sanitize_utf8(
+                    os.path.relpath(full_path, resolved).replace(os.sep, "/")
+                ) if os.path.isdir(resolved) else rel
+                candidate = rel_start if has_slash else _sanitize_utf8(os.path.basename(full_path))
+                if not glob_rx.match(candidate) and not (has_slash and glob_rx.match(rel)):
+                    return
+            try:
+                handle, _ = self._open_regular_ro(real, rel)
+            except RofsError:
+                return
+            try:
+                with handle as f:
+                    head = f.read(8192)
+                    if b"\x00" in head:
+                        return
+                    f.seek(0)
+                    for lineno, raw_line in enumerate(f, 1):
+                        if lineno & 1023 == 0 and time.monotonic() > deadline:
+                            timed_out = True
+                            truncated = True
+                            return
+                        if b"\x00" in raw_line:
+                            return
+                        text = raw_line.decode("utf-8", errors="replace").rstrip("\r\n")
+                        if rx.search(text):
+                            if len(text) > 500:
+                                text = text[:500] + "..."
+                            formatted = "%s:%d:%s" % (rel, lineno, text)
+                            fmt_bytes = len(formatted.encode("utf-8")) + 1
+                            if len(matches) >= max_matches or (matches and out_bytes + fmt_bytes > ROFS_GREP_MAX_BYTES):
+                                truncated = True
+                                return
+                            if not matches and fmt_bytes > ROFS_GREP_MAX_BYTES:
+                                matches.append(formatted[:ROFS_GREP_MAX_BYTES])
+                                truncated = True
+                                return
+                            matches.append(formatted)
+                            out_bytes += fmt_bytes
+            except OSError:
+                return
+
+        if os.path.isfile(resolved):
+            if time.monotonic() > deadline:
+                timed_out = True
+                truncated = True
+            else:
+                search_one_file(resolved)
+        else:
+            for folder, dirnames, filenames in os.walk(resolved, topdown=True, followlinks=False):
+                if time.monotonic() > deadline:
+                    timed_out = True
+                    truncated = True
+                    break
+                dirnames[:] = [
+                    d for d in sorted(dirnames)
+                    if d not in ROFS_SKIP_DIRS and not os.path.islink(os.path.join(folder, d))
+                ]
+                for name in sorted(filenames):
+                    if time.monotonic() > deadline:
+                        timed_out = True
+                        truncated = True
+                        break
+                    visited += 1
+                    if visited > ROFS_MAX_WALK_ENTRIES:
+                        walk_limit_hit = True
+                        truncated = True
+                        break
+                    full = os.path.join(folder, name)
+                    if os.path.islink(full):
+                        continue  # match rg --no-follow on directory walks
+                    search_one_file(full)
+                    if truncated:
+                        break
+                if truncated:
+                    break
+        if timed_out and not matches:
+            raise RofsError("grep_files timed out after %ds." % ROFS_GREP_TIMEOUT)
+        notes = []
+        if timed_out:
+            notes.append("timed out")
+        elif walk_limit_hit:
+            notes.append("walk limit reached")
+        if skipped_large:
+            notes.append("skipped %d file%s >4 MiB" % (skipped_large, "" if skipped_large == 1 else "s"))
+        note = (" (%s)" % "; ".join(notes)) if notes else ""
+        return matches, truncated, note
+
+
+class Server(StdioMcpServer):
+    """MCP over stdio: one JSON-RPC message per line."""
+
+    def __init__(self):
+        self.thread = env("THREAD", uuid.uuid4().hex[:4])
+        self.subagents = subagents_enabled()
+        tools = [dict(TOOLS[0], description=ask_description())] + TOOLS[1:] + (
+            SUBAGENT_TOOLS if self.subagents else [])
+        super().__init__(tools)
+        self.jobs = {}
+        self.last = {}  # the newest job of each kind, by the tool that waits for it
+
+    def initialize_instructions(self):
+        return ask_description() + ("\n\n" + SUBAGENT_DESCRIPTION if self.subagents else "")
 
     def call_tool(self, name, args):
         if name == "expert_status":
@@ -3530,7 +4813,7 @@ def main(argv=None):
                     "coding agent can ping over MCP, plus optional Codex subagents.",
     )
     parser.add_argument("--version", action="version", version=__version__)
-    sub = parser.add_subparsers(dest="command")
+    sub = parser.add_subparsers(dest="command", metavar="{serve,ask,status,set-advisors,reset}")
     sub.add_parser("serve", help="run the MCP server on stdio (the default)")
     asker = sub.add_parser("ask", help="ask from a shell, for agents without MCP")
     asker.add_argument("question", help="the question, or - to read it from stdin")
@@ -3557,11 +4840,18 @@ def main(argv=None):
     choice.add_argument("--clear", action="store_true", help="remove this repository's path setting")
     reset = sub.add_parser("reset", help="forget persistent Claude advisor sessions and branches")
     reset.add_argument("--model", help="forget only this Claude model's session and its branches (default: all)")
+    rofs = sub.add_parser("_rofs-mcp")
+    rofs.add_argument("--root", required=True, help="canonical workspace root directory")
+    rofs.add_argument("--extra-file", action="append", default=[], dest="extra_files",
+                      help="additional read-only file allowed for read_file (repeatable)")
     for command in (asker, status, reset, setter):
         command.add_argument("--workdir", default=os.getcwd(), help="checkout or worktree (default: here)")
     args = parser.parse_args(argv)
 
     try:
+        if args.command == "_rofs-mcp":
+            RofsServer(args.root, extra_files=args.extra_files).serve()
+            return 0
         if args.command == "set-advisors":
             checkout, _ = repo_identity(args.workdir)
             set_repo_advisors(checkout, args.advisors)
@@ -3575,6 +4865,7 @@ def main(argv=None):
         subagents = subagent_settings() if subagents_enabled() else None
         checkpoints = proactive()
         codex_fast = switch("CODEX_FAST", "on")
+        codex_rofs_setting()
         if threading.current_thread() is threading.main_thread():
             for name in ("SIGTERM", "SIGHUP"):
                 if hasattr(signal, name):

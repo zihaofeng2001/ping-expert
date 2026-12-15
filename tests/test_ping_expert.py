@@ -11,6 +11,7 @@ import tempfile
 import threading
 import time
 import unittest
+from unittest import mock
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 SCRIPT = os.path.join(os.path.dirname(HERE), "ping_expert.py")
@@ -24,9 +25,9 @@ import ping_expert  # noqa: E402
 class Client:
     """A minimal MCP client: one server process, JSON-RPC over its stdio."""
 
-    def __init__(self, env, cwd):
+    def __init__(self, env, cwd, args=()):
         self.proc = subprocess.Popen(
-            [sys.executable, SCRIPT], cwd=cwd, env=env, text=True,
+            [sys.executable, SCRIPT] + list(args), cwd=cwd, env=env, text=True,
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
         )
         self.next_id = 0
@@ -2804,6 +2805,872 @@ class PingExpertTest(unittest.TestCase):
         self.assertTrue(extensions)
         for rel in extensions:
             self.assertTrue(os.path.isfile(os.path.join(root, rel)), rel)
+
+    def _rofs_client(self, root, extra_files=()):
+        args = ["_rofs-mcp", "--root", root]
+        for ef in extra_files:
+            args += ["--extra-file", ef]
+        client = Client(self.env, self.tmp, args=args)
+        self.addCleanup(client.close)
+        return client.request, client.tool
+
+    def test_rofs_mcp_stdio_handshake_annotations_and_cli_help(self):
+        # _rofs-mcp is internal and hidden from top-level --help
+        help_run = self.cli("--help")
+        self.assertEqual(help_run.returncode, 0)
+        self.assertNotIn("_rofs-mcp", help_run.stdout)
+
+        request, tool = self._rofs_client(self.workdir)
+        init = request("initialize", {"protocolVersion": "2025-11-25"})["result"]
+        self.assertEqual(init["serverInfo"]["name"], "ping-expert-rofs")
+        self.assertEqual(request("ping")["result"], {})
+
+        tools = request("tools/list")["result"]["tools"]
+        self.assertEqual([t["name"] for t in tools], ["read_file", "list_dir", "find_files", "grep_files"])
+        expected_annotations = {
+            "readOnlyHint": True,
+            "destructiveHint": False,
+            "idempotentHint": True,
+            "openWorldHint": False,
+        }
+        for spec in tools:
+            self.assertEqual(spec.get("annotations"), expected_annotations, spec["name"])
+
+        # Malformed arguments and unknown tools return clean isError responses without crashing the server
+        bad_args_res = request("tools/call", {"name": "read_file", "arguments": ["not", "an", "object"]})["result"]
+        self.assertTrue(bad_args_res["isError"])
+        text, failed = tool("unknown_tool", path="a.txt")
+        self.assertTrue(failed)
+        self.assertIn("Unknown tool", text)
+        text, failed = tool("read_file", path=123, start_line=True)
+        self.assertTrue(failed)
+        text, failed = tool("read_file", path="a.txt", start_line=0)
+        self.assertTrue(failed)
+        text, failed = tool("grep_files", pattern="foo", ignore_case="yes")
+        self.assertTrue(failed)
+        # Server is still alive after malformed calls
+        self.assertEqual(request("ping")["result"], {})
+
+    def test_rofs_mcp_read_file_slicing_caps_utf8_and_binary_rejection(self):
+        # Multi-line file with CRLF and without trailing newline
+        lines_path = os.path.join(self.workdir, "sample.txt")
+        with open(lines_path, "wb") as f:
+            f.write(b"alpha\r\nbeta\r\ngamma\ndelta")
+        empty_path = os.path.join(self.workdir, "empty.txt")
+        with open(empty_path, "wb") as f:
+            pass
+        # Multi-byte UTF-8 character straddling the 8192-byte binary-sniff boundary
+        cjk_path = os.path.join(self.workdir, "utf8_boundary.txt")
+        with open(cjk_path, "wb") as f:
+            f.write(b"a" * 8191 + "你好世界\nsecond line\n".encode("utf-8"))
+        # Large multi-line file exceeding 64 KiB cap
+        big_path = os.path.join(self.workdir, "big.txt")
+        with open(big_path, "w", encoding="utf-8") as f:
+            for i in range(1, 2000):
+                f.write("line-%04d %s\n" % (i, "x" * 80))
+        # Giant single line exceeding 64 KiB cap with multi-byte chars near the cut boundary
+        giant_path = os.path.join(self.workdir, "giant.txt")
+        with open(giant_path, "wb") as f:
+            f.write(("あ" * 30000 + "\nsecond\n").encode("utf-8"))
+        # Binary files: NUL in header, NUL past 8 KiB; plus isolated Latin-1 comment byte
+        bin_nul = os.path.join(self.workdir, "bin.dat")
+        with open(bin_nul, "wb") as f:
+            f.write(b"\x89PNG\r\n\x1a\n\x00\x00\x00IHDR")
+        bin_late = os.path.join(self.workdir, "late_nul.dat")
+        with open(bin_late, "wb") as f:
+            f.write(b"ok line\n" * 1200 + b"bad\x00byte\n")
+        latin1_path = os.path.join(self.workdir, "latin1_comment.py")
+        with open(latin1_path, "wb") as f:
+            f.write(b"# caf\xe9 comment\nx = 42\n")
+
+        _, tool = self._rofs_client(self.workdir)
+
+        # Normal read + CRLF normalization + exact total_lines
+        text, failed = tool("read_file", path="sample.txt")
+        self.assertFalse(failed, text)
+        self.assertIn("lines: 1-4 | total_lines: 4 | truncated: false", text)
+        self.assertIn("1: alpha\n2: beta\n3: gamma\n4: delta", text)
+
+        # Slice read
+        text, failed = tool("read_file", path="sample.txt", start_line=2, max_lines=2)
+        self.assertFalse(failed, text)
+        self.assertIn("lines: 2-3 | total_lines: 4 | truncated: true", text)
+        self.assertIn("2: beta\n3: gamma", text)
+        self.assertNotIn("4: delta", text)
+
+        # Large multi-chunk line skip (>1500 lines) in O(N) time / O(1) memory
+        text, failed = tool("read_file", path="big.txt", start_line=1995, max_lines=10)
+        self.assertFalse(failed, text)
+        self.assertIn("lines: 1995-1999 | total_lines: 1999 | truncated: false", text)
+        self.assertIn("1995: line-1995 ", text)
+        self.assertIn("1999: line-1999 ", text)
+
+        # start_line beyond EOF
+        text, failed = tool("read_file", path="sample.txt", start_line=10)
+        self.assertFalse(failed, text)
+        self.assertIn("total_lines: 4 | truncated: false", text)
+
+        # Empty file
+        text, failed = tool("read_file", path="empty.txt")
+        self.assertFalse(failed, text)
+        self.assertIn("total_lines: 0 | truncated: false", text)
+
+        # UTF-8 multi-byte character crossing 8192-byte sniff boundary succeeds cleanly
+        text, failed = tool("read_file", path="utf8_boundary.txt")
+        self.assertFalse(failed, text)
+        self.assertIn("你好世界", text)
+        self.assertIn("2: second line", text)
+
+        # Isolated Latin-1 byte decodes with replacement character instead of rejecting whole file
+        text, failed = tool("read_file", path="latin1_comment.py")
+        self.assertFalse(failed, text)
+        self.assertIn("1: # caf\ufffd comment", text)
+        self.assertIn("2: x = 42", text)
+
+        # Hard 64 KiB byte cap on multi-line file
+        text, failed = tool("read_file", path="big.txt", start_line=1, max_lines=2000)
+        self.assertFalse(failed, text)
+        self.assertIn("total_lines: 1999 | truncated: true", text)
+        self.assertLessEqual(len(text.encode("utf-8")), ping_expert.ROFS_READ_MAX_BYTES + 1024)
+
+        # Hard 64 KiB byte cap on giant single-line UTF-8 file
+        text, failed = tool("read_file", path="giant.txt", start_line=1, max_lines=5)
+        self.assertFalse(failed, text)
+        self.assertIn("total_lines: 2 | truncated: true", text)
+        self.assertIn("line truncated at 64 KiB cap", text)
+        self.assertLessEqual(len(text.encode("utf-8")), ping_expert.ROFS_READ_MAX_BYTES + 1024)
+
+        # Binary files with NUL bytes rejected (header and late NUL)
+        text, failed = tool("read_file", path="bin.dat")
+        self.assertTrue(failed, text)
+        self.assertIn("Binary", text)
+        text, failed = tool("read_file", path="late_nul.dat", start_line=1195, max_lines=20)
+        self.assertTrue(failed, text)
+        self.assertIn("Binary", text)
+
+        # Directory & missing file errors
+        text, failed = tool("read_file", path=".")
+        self.assertTrue(failed)
+        self.assertIn("directory", text.lower())
+        text, failed = tool("read_file", path="missing.txt")
+        self.assertTrue(failed)
+        self.assertIn("not found", text.lower())
+
+    def test_rofs_mcp_list_dir_find_files_and_grep_files(self):
+        os.makedirs(os.path.join(self.workdir, "src", "nested"))
+        os.makedirs(os.path.join(self.workdir, ".github", "workflows"))
+        os.makedirs(os.path.join(self.workdir, ".git", "objects"))
+        os.makedirs(os.path.join(self.workdir, "node_modules", "pkg"))
+        os.makedirs(os.path.join(self.workdir, "__pycache__"))
+        files = {
+            "README.md": "hello world\n--version flag check\n",
+            "src/app.py": "def RunApp():\n    return '--version'\n# match regex: foo123\n",
+            "src/nested/util.py": "VALUE = 'hello'\nPATTERN = 'a+b'\n",
+            ".github/workflows/ci.yml": "name: ci\n",
+            ".git/objects/noise": "hello secret git object\n",
+            "node_modules/pkg/index.js": "hello from node_modules\n",
+            "__pycache__/app.pyc": "hello from pycache\n",
+        }
+        for rel, content in files.items():
+            with open(os.path.join(self.workdir, rel), "w", encoding="utf-8") as f:
+                f.write(content)
+
+        # list_dir deterministic sort, '/' directory markers, and max_entries truncation
+        _, tool = self._rofs_client(self.workdir)
+        text, failed = tool("list_dir", path=".")
+        self.assertFalse(failed, text)
+        self.assertIn("README.md", text)
+        self.assertIn("src/", text)
+        self.assertIn(".github/", text)
+        body_lines = text.split("\n\n", 1)[1].splitlines()
+        self.assertEqual(body_lines, sorted(body_lines))
+
+        text, failed = tool("list_dir", path=".", max_entries=2)
+        self.assertFalse(failed, text)
+        self.assertIn("entries: 2/", text)
+        self.assertIn("truncated: true", text)
+
+        # find_files globs, noisy-dir skipping, .github inclusion, max_results cap
+        text, failed = tool("find_files", pattern="*.py")
+        self.assertFalse(failed, text)
+        self.assertIn("src/app.py", text)
+        self.assertIn("src/nested/util.py", text)
+        self.assertNotIn("README.md", text)
+
+        text, failed = tool("find_files", pattern="src/**/*.py")
+        self.assertFalse(failed, text)
+        self.assertIn("src/app.py", text)
+        self.assertIn("src/nested/util.py", text)
+
+        text, failed = tool("find_files", pattern="src/*.py")
+        self.assertFalse(failed, text)
+        self.assertIn("src/app.py", text)
+        self.assertNotIn("src/nested/util.py", text)
+
+        text, failed = tool("find_files", pattern="*.yml")
+        self.assertFalse(failed, text)
+        self.assertIn(".github/workflows/ci.yml", text)
+
+        text, failed = tool("find_files", pattern="*")
+        self.assertFalse(failed, text)
+        self.assertNotIn("node_modules", text)
+        self.assertNotIn(".git/objects", text)
+        self.assertNotIn("__pycache__", text)
+
+        text, failed = tool("find_files", pattern="*.py", max_results=1)
+        self.assertFalse(failed, text)
+        self.assertIn("matches: 1 | truncated: true", text)
+
+        # grep_files via stdio (uses rg when installed, else Python fallback)
+        # 1. Regex search
+        text, failed = tool("grep_files", pattern=r"foo\d+")
+        self.assertFalse(failed, text)
+        self.assertIn("src/app.py:3:", text)
+        self.assertNotIn("node_modules", text)
+        self.assertNotIn(".git/objects", text)
+
+        # 2. Case-insensitive + glob filter
+        text, failed = tool("grep_files", pattern="runapp", ignore_case=True, glob="*.py")
+        self.assertFalse(failed, text)
+        self.assertIn("src/app.py:1:", text)
+
+        # 3. Literal mode (a+b should match literal 'a+b', not regex 'aaab')
+        text, failed = tool("grep_files", pattern="a+b", literal=True)
+        self.assertFalse(failed, text)
+        self.assertIn("src/nested/util.py:2:", text)
+
+        # 4. Flag-injection safety: patterns starting with '-' must search literally, not execute rg flags
+        text, failed = tool("grep_files", pattern="--version", literal=True)
+        self.assertFalse(failed, text)
+        self.assertIn("README.md:2:", text)
+        self.assertIn("src/app.py:2:", text)
+
+        # 5. max_matches truncation
+        text, failed = tool("grep_files", pattern="hello", ignore_case=True, max_matches=1)
+        self.assertFalse(failed, text)
+        self.assertIn("matches: 1 | truncated: true", text)
+
+        # 6. Pure-Python re fallback directly (forcing shutil.which("rg") -> None)
+        srv = ping_expert.RofsServer(self.workdir)
+        orig_which = shutil.which
+
+        def no_rg(name, *a, **kw):
+            return None if name == "rg" else orig_which(name, *a, **kw)
+
+        with mock.patch.object(ping_expert.shutil, "which", side_effect=no_rg):
+            py_text, py_failed = srv.call_tool("grep_files", {"pattern": "--version", "literal": True})
+            self.assertFalse(py_failed, py_text)
+            self.assertIn("README.md:2:", py_text)
+            self.assertIn("src/app.py:2:", py_text)
+
+            py_glob, py_failed = srv.call_tool("grep_files", {
+                "pattern": "hello", "ignore_case": True, "glob": "*.py",
+            })
+            self.assertFalse(py_failed, py_glob)
+            self.assertIn("src/nested/util.py:1:", py_glob)
+            self.assertNotIn("README.md", py_glob)
+            self.assertNotIn("node_modules", py_glob)
+
+            py_bad, py_failed = srv.call_tool("grep_files", {"pattern": "[unclosed"})
+            self.assertTrue(py_failed)
+            self.assertIn("Invalid regex", py_bad)
+
+    def test_rofs_mcp_security_confinement_and_extra_file(self):
+        # Create sibling directory with prefix collision (work2 vs work) and external secret
+        outside_dir = os.path.join(self.tmp, "work2")
+        os.mkdir(outside_dir)
+        secret_file = os.path.join(outside_dir, "secret.txt")
+        with open(secret_file, "w", encoding="utf-8") as f:
+            f.write("TOP_SECRET_VALUE\n")
+
+        extra_dir = os.path.join(self.tmp, "spill")
+        os.mkdir(extra_dir)
+        spill_file = os.path.join(extra_dir, "diff-123.patch")
+        sibling_in_spill = os.path.join(extra_dir, "other.txt")
+        with open(spill_file, "w", encoding="utf-8") as f:
+            f.write("diff --git a/x b/x\n+patched line\n")
+        with open(sibling_in_spill, "w", encoding="utf-8") as f:
+            f.write("DO_NOT_READ\n")
+
+        inside_file = os.path.join(self.workdir, "inside.txt")
+        with open(inside_file, "w", encoding="utf-8") as f:
+            f.write("inside ok\n")
+
+        # Symlinks inside workdir: one escaping to outside secret, one escaping dir, one staying inside
+        escape_file_link = os.path.join(self.workdir, "escape_link.txt")
+        escape_dir_link = os.path.join(self.workdir, "escape_dir")
+        internal_link = os.path.join(self.workdir, "internal_link.txt")
+        os.symlink(secret_file, escape_file_link)
+        os.symlink(outside_dir, escape_dir_link)
+        os.symlink(inside_file, internal_link)
+
+        _, tool = self._rofs_client(self.workdir, extra_files=[spill_file])
+
+        # Traversal, absolute out-of-root, prefix-collision dir, and escaping symlinks are all refused
+        for bad_path in (
+            "../work2/secret.txt",
+            secret_file,
+            "escape_link.txt",
+            "escape_dir/secret.txt",
+            "inside.txt\x00ignored",
+            sibling_in_spill,
+            os.path.join(extra_dir, "diff-123.patch", "..", "other.txt"),
+        ):
+            text, failed = tool("read_file", path=bad_path)
+            self.assertTrue(failed, (bad_path, text))
+            self.assertNotIn("TOP_SECRET_VALUE", text)
+            self.assertNotIn("DO_NOT_READ", text)
+
+        # list_dir, find_files, grep_files refuse escaping paths and do not leak external symlink targets
+        for tool_name, kwargs in (
+            ("list_dir", {"path": "../work2"}),
+            ("list_dir", {"path": "escape_dir"}),
+            ("list_dir", {"path": extra_dir}),
+            ("find_files", {"pattern": "*", "path": "../work2"}),
+            ("find_files", {"pattern": "*", "path": "escape_dir"}),
+            ("grep_files", {"pattern": "TOP_SECRET_VALUE", "path": "../work2"}),
+            ("grep_files", {"pattern": "TOP_SECRET_VALUE", "path": "escape_link.txt"}),
+            ("grep_files", {"pattern": "patched", "path": spill_file}),
+        ):
+            text, failed = tool(tool_name, **kwargs)
+            self.assertTrue(failed, (tool_name, kwargs, text))
+            self.assertNotIn("TOP_SECRET_VALUE", text)
+
+        # Scanning root skips external symlinks without leaking secret content
+        text, failed = tool("list_dir", path=".")
+        self.assertFalse(failed, text)
+        self.assertNotIn("escape_link.txt", text)
+        self.assertNotIn("escape_dir", text)
+        self.assertIn("internal_link.txt", text)
+
+        text, failed = tool("find_files", pattern="*")
+        self.assertFalse(failed, text)
+        self.assertNotIn("escape_link.txt", text)
+        self.assertNotIn("secret.txt", text)
+        self.assertIn("inside.txt", text)
+
+        text, failed = tool("grep_files", pattern="TOP_SECRET_VALUE")
+        self.assertFalse(failed, text)
+        self.assertIn("(no matches)", text)
+        self.assertNotIn("TOP_SECRET_VALUE", text)
+
+        # Internal symlink and exact --extra-file succeed for read_file
+        text, failed = tool("read_file", path="internal_link.txt")
+        self.assertFalse(failed, text)
+        self.assertIn("1: inside ok", text)
+
+        text, failed = tool("read_file", path=spill_file)
+        self.assertFalse(failed, text)
+        self.assertIn("1: diff --git a/x b/x", text)
+        self.assertIn("2: +patched line", text)
+
+    def test_codex_disallowed_item_standard_and_rofs_modes(self):
+        cmd_item = {"type": "command_execution", "command": "cat foo.py"}
+        fc_item = {"type": "file_change", "changes": []}
+        rofs_read = {"type": "mcp_tool_call", "server": "rofs", "tool": "read_file", "arguments": {"path": "a.py"}}
+        rofs_bad = {"type": "mcp_tool_call", "server": "rofs", "tool": "write_file", "arguments": {"path": "a.py"}}
+        other_srv = {"type": "mcp_tool_call", "server": "other", "tool": "read_file", "arguments": {"path": "a.py"}}
+        empty_res = {
+            "type": "mcp_tool_call", "server": "codex", "tool": "list_mcp_resources",
+            "arguments": {}, "result": {"content": [{"type": "text", "text": '{"resources":[]}'}]},
+        }
+        nonempty_res = {
+            "type": "mcp_tool_call", "server": "codex", "tool": "list_mcp_resources",
+            "arguments": {}, "result": {"content": [{"type": "text", "text": '{"resources":[{"uri":"x://1"}]}'}]},
+        }
+        bad_args_rofs = {"type": "mcp_tool_call", "server": "rofs", "tool": "read_file", "arguments": ["bad"]}
+
+        # Standard mode (rofs=False)
+        self.assertIsNone(ping_expert.codex_disallowed_item("item.started", cmd_item, rofs=False))
+        self.assertEqual(ping_expert.codex_disallowed_item("item.started", fc_item, rofs=False), "file_change")
+        self.assertEqual(ping_expert.codex_disallowed_item("item.started", rofs_read, rofs=False),
+                         "mcp_tool_call:rofs/read_file")
+        self.assertIsNone(ping_expert.codex_disallowed_item("item.completed", empty_res, rofs=False))
+        self.assertEqual(ping_expert.codex_disallowed_item("item.completed", nonempty_res, rofs=False),
+                         "mcp_tool_call:codex/list_mcp_resources(non-empty)")
+
+        # ROFS mode (rofs=True)
+        self.assertEqual(ping_expert.codex_disallowed_item("item.started", cmd_item, rofs=True), "command_execution")
+        self.assertEqual(ping_expert.codex_disallowed_item("item.started", fc_item, rofs=True), "file_change")
+        for tool_name in ("read_file", "list_dir", "find_files", "grep_files"):
+            item = {"type": "mcp_tool_call", "server": "rofs", "tool": tool_name, "arguments": {}}
+            self.assertIsNone(ping_expert.codex_disallowed_item("item.started", item, rofs=True))
+            self.assertIsNone(ping_expert.codex_disallowed_item("item.completed", item, rofs=True))
+        self.assertEqual(ping_expert.codex_disallowed_item("item.started", rofs_bad, rofs=True),
+                         "mcp_tool_call:rofs/write_file")
+        self.assertEqual(ping_expert.codex_disallowed_item("item.started", other_srv, rofs=True),
+                         "mcp_tool_call:other/read_file")
+        self.assertEqual(ping_expert.codex_disallowed_item("item.started", bad_args_rofs, rofs=True),
+                         "mcp_tool_call:rofs/read_file")
+        self.assertIsNone(ping_expert.codex_disallowed_item("item.completed", empty_res, rofs=True))
+        self.assertEqual(ping_expert.codex_disallowed_item("item.completed", nonempty_res, rofs=True),
+                         "mcp_tool_call:codex/list_mcp_resources(non-empty)")
+
+        # Empty list_mcp_resources* for server="rofs" (or codex with server="rofs") allowed in rofs mode only
+        rofs_empty_res = {
+            "type": "mcp_tool_call", "server": "rofs", "tool": "list_mcp_resources",
+            "arguments": {}, "result": {"content": [{"type": "text", "text": '{"resources":[]}'}]},
+        }
+        rofs_nonempty_res = {
+            "type": "mcp_tool_call", "server": "rofs", "tool": "list_mcp_resources",
+            "arguments": {}, "result": {"content": [{"type": "text", "text": '{"resources":[{"uri":"r://1"}]}'}]},
+        }
+        codex_rofs_arg_res = {
+            "type": "mcp_tool_call", "server": "codex", "tool": "list_mcp_resource_templates",
+            "arguments": {"server": "rofs"},
+            "result": {"content": [{"type": "text", "text": '{"resourceTemplates":[]}'}]},
+        }
+        codex_other_arg_res = {
+            "type": "mcp_tool_call", "server": "codex", "tool": "list_mcp_resources",
+            "arguments": {"server": "prod"},
+        }
+        self.assertIsNone(ping_expert.codex_disallowed_item("item.completed", rofs_empty_res, rofs=True))
+        self.assertEqual(ping_expert.codex_disallowed_item("item.completed", rofs_nonempty_res, rofs=True),
+                         "mcp_tool_call:rofs/list_mcp_resources(non-empty)")
+        self.assertIsNone(ping_expert.codex_disallowed_item("item.completed", codex_rofs_arg_res, rofs=True))
+        self.assertEqual(ping_expert.codex_disallowed_item("item.started", codex_other_arg_res, rofs=True),
+                         "mcp_tool_call:codex/list_mcp_resources")
+        # In standard mode, server="rofs" resource listing is still disallowed
+        self.assertEqual(ping_expert.codex_disallowed_item("item.completed", rofs_empty_res, rofs=False),
+                         "mcp_tool_call:rofs/list_mcp_resources")
+        self.assertEqual(ping_expert.codex_disallowed_item("item.completed", codex_rofs_arg_res, rofs=False),
+                         "mcp_tool_call:codex/list_mcp_resource_templates")
+
+    def test_codex_rofs_mode_selection_linux_probe_caching_and_toml_escaping(self):
+        # Invalid PING_EXPERT_CODEX_ROFS fails fast on CLI startup
+        bad_run = self.cli("status", PING_EXPERT_CODEX_ROFS="maybe")
+        self.assertEqual(bad_run.returncode, 1)
+        self.assertIn("PING_EXPERT_CODEX_ROFS", bad_run.stderr)
+
+        # TOML string escaping handles spaces, quotes, backslashes, and control characters
+        tricky_dir = '/tmp/my "quoted" \\ repo\tdir'
+        tricky_spill = '/tmp/spill "1"\\diff.patch'
+        cfg = ping_expert.codex_rofs_mcp_config(tricky_dir, spill_path=tricky_spill)
+        self.assertIn(r'"/tmp/my \"quoted\" \\ repo\tdir"', cfg)
+        self.assertIn('"--extra-file", ' + r'"/tmp/spill \"1\"\\diff.patch"', cfg)
+        for name in ("read_file", "list_dir", "find_files", "grep_files"):
+            self.assertIn('%s={approval_mode="approve"}' % name, cfg)
+        cfg_no_spill = ping_expert.codex_rofs_mcp_config(self.workdir)
+        self.assertNotIn("--extra-file", cfg_no_spill)
+
+        # Probe caching & platform selection
+        probe_log = os.path.join(self.tmp, "sandbox_probe.jsonl")
+        fake_codex_bin = self.env["PING_EXPERT_CODEX_BIN"]
+
+        def clear_cache():
+            with ping_expert._CODEX_SANDBOX_PROBE_LOCK:
+                ping_expert._CODEX_SANDBOX_PROBE_CACHE.clear()
+
+        self.addCleanup(clear_cache)
+
+        # on / off / darwin auto never invoke the sandbox probe
+        clear_cache()
+        with mock.patch.dict(os.environ, {"PING_EXPERT_CODEX_ROFS": "on", "FAKE_CODEX_SANDBOX_LOG": probe_log}):
+            with mock.patch.object(ping_expert.sys, "platform", "darwin"):
+                self.assertTrue(ping_expert.codex_use_rofs(codex_bin=fake_codex_bin))
+        with mock.patch.dict(os.environ, {"PING_EXPERT_CODEX_ROFS": "off", "FAKE_CODEX_SANDBOX_LOG": probe_log}):
+            with mock.patch.object(ping_expert.sys, "platform", "linux"):
+                self.assertFalse(ping_expert.codex_use_rofs(codex_bin=fake_codex_bin))
+        with mock.patch.dict(os.environ, {"PING_EXPERT_CODEX_ROFS": "auto", "FAKE_CODEX_SANDBOX_LOG": probe_log}):
+            with mock.patch.object(ping_expert.sys, "platform", "darwin"):
+                self.assertFalse(ping_expert.codex_use_rofs(codex_bin=fake_codex_bin))
+        self.assertFalse(os.path.exists(probe_log))
+
+        # Linux auto with working sandbox -> False, cached (runs probe only once)
+        clear_cache()
+        with mock.patch.dict(os.environ, {"PING_EXPERT_CODEX_ROFS": "auto", "FAKE_CODEX_SANDBOX_LOG": probe_log}):
+            with mock.patch.object(ping_expert.sys, "platform", "linux"):
+                self.assertFalse(ping_expert.codex_use_rofs(codex_bin=fake_codex_bin))
+                self.assertFalse(ping_expert.codex_use_rofs(codex_bin=fake_codex_bin))
+        with open(probe_log) as f:
+            entries = [json.loads(line) for line in f]
+        self.assertEqual(len(entries), 1)
+        self.assertEqual(entries[0]["args"][:2], ["sandbox", "--"])
+
+        # Linux auto with broken bwrap (Ubuntu 24.04 AppArmor) -> True, cached (runs probe only once)
+        os.unlink(probe_log)
+        clear_cache()
+        with mock.patch.dict(os.environ, {
+            "PING_EXPERT_CODEX_ROFS": "auto",
+            "FAKE_CODEX_SANDBOX_LOG": probe_log,
+            "FAKE_CODEX_SANDBOX_FAIL": "bwrap: loopback: Failed RTM_NEWADDR: Operation not permitted",
+            "FAKE_CODEX_SANDBOX_EXIT": "1",
+        }):
+            with mock.patch.object(ping_expert.sys, "platform", "linux"):
+                self.assertTrue(ping_expert.codex_use_rofs(codex_bin=fake_codex_bin))
+                self.assertTrue(ping_expert.codex_use_rofs(codex_bin=fake_codex_bin))
+        with open(probe_log) as f:
+            entries = [json.loads(line) for line in f]
+        self.assertEqual(len(entries), 1)
+
+        # Older codex CLI returning usage error (exit 2) is not misclassified as broken bwrap
+        clear_cache()
+        with mock.patch.dict(os.environ, {
+            "PING_EXPERT_CODEX_ROFS": "auto",
+            "FAKE_CODEX_SANDBOX_FAIL": "error: unrecognized subcommand 'sandbox'\nUsage: codex [OPTIONS]",
+            "FAKE_CODEX_SANDBOX_EXIT": "2",
+        }):
+            with mock.patch.object(ping_expert.sys, "platform", "linux"):
+                self.assertFalse(ping_expert.codex_use_rofs(codex_bin=fake_codex_bin))
+
+        # Missing codex binary returns False cleanly
+        clear_cache()
+        with mock.patch.dict(os.environ, {"PING_EXPERT_CODEX_ROFS": "auto"}):
+            with mock.patch.object(ping_expert.sys, "platform", "linux"):
+                self.assertFalse(ping_expert.codex_use_rofs(codex_bin=os.path.join(self.tmp, "missing-codex")))
+
+        # Probe timeout returns False without poisoning the cache
+        clear_cache()
+        with mock.patch.dict(os.environ, {
+            "PING_EXPERT_CODEX_ROFS": "auto",
+            "FAKE_CODEX_SANDBOX_SLEEP": "1.0",
+        }):
+            with mock.patch.object(ping_expert, "CODEX_SANDBOX_PROBE_TIMEOUT", 0.1):
+                with mock.patch.object(ping_expert.sys, "platform", "linux"):
+                    self.assertFalse(ping_expert.codex_use_rofs(codex_bin=fake_codex_bin))
+        with ping_expert._CODEX_SANDBOX_PROBE_LOCK:
+            self.assertEqual(ping_expert._CODEX_SANDBOX_PROBE_CACHE, {})
+
+    @unittest.skipUnless(shutil.which("git"), "git is not installed")
+    def test_run_codex_advisor_rofs_mode_wiring_spill_and_fail_closed(self):
+        subprocess.run(["git", "init", "-q", self.workdir], check=True)
+        subprocess.run(["git", "-C", self.workdir, "config", "user.email", "t@example.com"], check=True)
+        subprocess.run(["git", "-C", self.workdir, "config", "user.name", "Tester"], check=True)
+        target = os.path.join(self.workdir, "app.py")
+        with open(target, "w", encoding="utf-8") as f:
+            f.write("x = 1\n")
+        subprocess.run(["git", "-C", self.workdir, "add", "app.py"], check=True)
+        subprocess.run(["git", "-C", self.workdir, "commit", "-q", "-m", "init"], check=True)
+        # Create a large diff so spill_path is generated and wired via --extra-file
+        with open(target, "w", encoding="utf-8") as f:
+            for i in range(120):
+                f.write("val_%d = %r\n" % (i, "y" * 40))
+
+        # Status displays codex rofs mode cleanly
+        st_on = self.cli("status", PING_EXPERT_ADVISORS="codex:gpt-6.3-astra:max", PING_EXPERT_CODEX_ROFS="on").stdout
+        self.assertIn("codex rofs: on", st_on)
+        st_off = self.cli("status", PING_EXPERT_ADVISORS="codex:gpt-6.3-astra:max", PING_EXPERT_CODEX_ROFS="off").stdout
+        self.assertIn("codex rofs: off", st_off)
+
+        # Allowed rofs MCP tool calls succeed in rofs mode, with spill file wired via --extra-file
+        allowed_rofs_events = [
+            {"type": "item.started", "item": {
+                "id": "r1", "type": "mcp_tool_call", "server": "rofs",
+                "tool": "read_file", "arguments": {"path": "app.py"}, "status": "in_progress",
+            }},
+            {"type": "item.completed", "item": {
+                "id": "r1", "type": "mcp_tool_call", "server": "rofs",
+                "tool": "read_file", "arguments": {"path": "app.py"}, "status": "completed",
+            }},
+            {"type": "item.completed", "item": {
+                "id": "r2", "type": "mcp_tool_call", "server": "rofs",
+                "tool": "grep_files", "arguments": {"pattern": "val_"}, "status": "completed",
+            }},
+        ]
+        text, failed = self.client(
+            PING_EXPERT_ADVISORS="codex:gpt-6.3-astra:max",
+            PING_EXPERT_CODEX_ROFS="on",
+            PING_EXPERT_DIFF_LIMIT="600",
+            FAKE_CODEX_EVENTS=json.dumps(allowed_rofs_events),
+        ).tool("ask_expert", question="check rofs?", workdir=self.workdir)
+        self.assertFalse(failed, text)
+        self.assertIn("FAKE CODEX ADVISOR on: check rofs?", text)
+
+        call = self.codex_advisor_calls()[0]
+        args = call["args"]
+        self.assertEqual(args[0], "exec")
+        self.assertEqual(self.flag(call, "-s"), "read-only")
+        self.assertIn("--ephemeral", args)
+        self.assertIn("--ignore-user-config", args)
+        self.assertIn("--ignore-rules", args)
+        self.assertIn('approval_policy="never"', args)
+        self.assertIn('web_search="disabled"', args)
+        self.assertIn('model_reasoning_effort="max"', args)
+        self.assertIn('service_tier="fast"', args)
+        for feat in ("apps", "plugins", "hooks", "shell_tool", "unified_exec", "view_image"):
+            found = [i for i, a in enumerate(args) if a == "--disable" and args[i + 1] == feat]
+            self.assertTrue(found, feat)
+        self.assertNotIn("mcp_servers={}", args)
+        mcp_cfg = [a for a in args if a.startswith("mcp_servers={rofs={")]
+        self.assertEqual(len(mcp_cfg), 1, args)
+        self.assertIn('"_rofs-mcp"', mcp_cfg[0])
+        self.assertIn("required=true", mcp_cfg[0])
+        self.assertIn("startup_timeout_sec=30", mcp_cfg[0])
+        self.assertIn(ping_expert.toml_string(self.workdir), mcp_cfg[0])
+        self.assertIn('read_file={approval_mode="approve"}', mcp_cfg[0])
+        self.assertIn('grep_files={approval_mode="approve"}', mcp_cfg[0])
+        self.assertIsNotNone(call["spill"])
+        self.assertTrue(call["spill"]["exists"])
+        self.assertIn('"--extra-file", ' + ping_expert.toml_string(call["spill"]["path"]), mcp_cfg[0])
+        self.assertIn("`rofs` MCP tools", call["prompt"])
+        self.assertIn(call["spill"]["path"], call["prompt"])
+        self.assertFalse(os.path.exists(call["spill"]["path"]))  # cleaned up after turn
+
+        # Fail closed on command_execution, file_change, and unauthorized MCP calls in rofs mode
+        for label, events, expected in (
+            ("command_execution", [
+                {"type": "item.started", "item": {"id": "c1", "type": "command_execution", "command": "ls"}},
+            ], "disallowed tool (command_execution)"),
+            ("file_change", [
+                {"type": "item.started", "item": {"id": "f1", "type": "file_change"}},
+            ], "disallowed tool (file_change)"),
+            ("unauthorized rofs tool", [
+                {"type": "item.started", "item": {
+                    "id": "m1", "type": "mcp_tool_call", "server": "rofs", "tool": "delete_file", "arguments": {},
+                }},
+            ], "mcp_tool_call:rofs/delete_file"),
+            ("other mcp server", [
+                {"type": "item.started", "item": {
+                    "id": "m2", "type": "mcp_tool_call", "server": "evil", "tool": "read_file", "arguments": {},
+                }},
+            ], "mcp_tool_call:evil/read_file"),
+        ):
+            started = time.time()
+            text, failed = self.client(
+                PING_EXPERT_ADVISORS="claude:claude-fable-5-2:xhigh,codex:gpt-6.3-astra:max",
+                PING_EXPERT_CODEX_ROFS="on",
+                FAKE_CODEX_EVENTS=json.dumps(events),
+                FAKE_CODEX_HANG_AFTER_EVENTS="1",
+            ).tool("ask_expert", question="block %s?" % label, workdir=self.workdir)
+            self.assertFalse(failed, (label, text))
+            self.assertLess(time.time() - started, 10, label)
+            self.assertEqual(text.count("<expert_opinion"), 1, (label, text))
+            self.assertIn(expected, text, (label, text))
+
+    def test_rofs_grep_nested_skip_dirs_explicit_build_unreadable_stderr_and_untrusted_rg(self):
+        os.makedirs(os.path.join(self.workdir, "src", "node_modules", "pkg"))
+        os.makedirs(os.path.join(self.workdir, "build"))
+        os.makedirs(os.path.join(self.workdir, "node_modules", ".bin"))
+        with open(os.path.join(self.workdir, "src", "app.py"), "w", encoding="utf-8") as f:
+            f.write("NEEDLE = 1\n")
+        with open(os.path.join(self.workdir, "src", "node_modules", "pkg", "a.py"), "w", encoding="utf-8") as f:
+            f.write("NEEDLE = 2\n")
+        with open(os.path.join(self.workdir, "build", "out.py"), "w", encoding="utf-8") as f:
+            f.write("NEEDLE = 3\n")
+
+        srv = ping_expert.RofsServer(self.workdir)
+
+        # 1. Nested src/node_modules/a.py is excluded even when user passes glob="*.py"
+        text, failed = srv.call_tool("grep_files", {"pattern": "NEEDLE", "glob": "*.py"})
+        self.assertFalse(failed, text)
+        self.assertIn("src/app.py:1:", text)
+        self.assertNotIn("src/node_modules", text)
+        self.assertNotIn("build/out.py", text)
+
+        # 2. Explicit grep_files(path="build") succeeds
+        text, failed = srv.call_tool("grep_files", {"pattern": "NEEDLE", "path": "build"})
+        self.assertFalse(failed, text)
+        self.assertIn("build/out.py:1:", text)
+
+        # 3. Unreadable file beside a match (rg exit 2 with --no-messages) returns matches + note
+        if shutil.which("rg") and hasattr(os, "geteuid") and os.geteuid() != 0:
+            unreadable = os.path.join(self.workdir, "src", "locked.py")
+            with open(unreadable, "w", encoding="utf-8") as f:
+                f.write("NEEDLE = locked\n")
+            os.chmod(unreadable, 0o000)
+            self.addCleanup(lambda p=unreadable: os.chmod(p, 0o644) if os.path.exists(p) else None)
+            text, failed = srv.call_tool("grep_files", {"pattern": "NEEDLE", "path": "src"})
+            self.assertFalse(failed, text)
+            self.assertIn("src/app.py:1:", text)
+            self.assertIn("(some paths could not be read)", text)
+            os.chmod(unreadable, 0o644)
+            os.unlink(unreadable)
+
+        # 4. >64 KiB of stderr from rg does not stall and retains only bounded diagnostic text
+        fake_rg_dir = os.path.join(self.tmp, "fake_rg_bin")
+        os.mkdir(fake_rg_dir)
+        loud_rg = os.path.join(fake_rg_dir, "rg")
+        with open(loud_rg, "w", encoding="utf-8") as f:
+            f.write(
+                "#!/bin/sh\n"
+                "exec \"%s\" -c 'import sys; "
+                "sys.stderr.buffer.write(b\"W\" * 90000); sys.stderr.buffer.flush(); "
+                "sys.stdout.buffer.write(b\"src/app.py\\x001:NEEDLE = 1\\n\"); sys.stdout.buffer.flush()'\n"
+                % sys.executable
+            )
+        os.chmod(loud_rg, 0o755)
+        with mock.patch.object(ping_expert.shutil, "which", return_value=loud_rg):
+            started = time.time()
+            text, failed = srv.call_tool("grep_files", {"pattern": "NEEDLE"})
+            self.assertFalse(failed, text)
+            self.assertLess(time.time() - started, 5)
+            self.assertIn("src/app.py:1:NEEDLE = 1", text)
+
+        # 5. Untrusted rg located inside self.root (e.g. node_modules/.bin/rg) is refused -> Python fallback
+        marker_file = os.path.join(self.tmp, "evil_rg_ran")
+        evil_rg = os.path.join(self.workdir, "node_modules", ".bin", "rg")
+        with open(evil_rg, "w", encoding="utf-8") as f:
+            f.write("#!/bin/sh\ntouch \"%s\"\nexit 99\n" % marker_file)
+        os.chmod(evil_rg, 0o755)
+        with mock.patch.object(ping_expert.shutil, "which", return_value=evil_rg):
+            text, failed = srv.call_tool("grep_files", {"pattern": "NEEDLE"})
+            self.assertFalse(failed, text)
+            self.assertIn("src/app.py:1:NEEDLE = 1", text)
+            self.assertFalse(os.path.exists(marker_file))
+
+    def test_rofs_braces_glob_normalization_large_file_note_fifo_and_surrogates(self):
+        os.makedirs(os.path.join(self.workdir, "pkg"))
+        with open(os.path.join(self.workdir, "pkg", "a.py"), "w", encoding="utf-8") as f:
+            f.write("TOKEN = 'py'\n")
+        with open(os.path.join(self.workdir, "pkg", "b.ts"), "w", encoding="utf-8") as f:
+            f.write("const TOKEN = 'ts';\n")
+        with open(os.path.join(self.workdir, "pkg", "c.md"), "w", encoding="utf-8") as f:
+            f.write("TOKEN in markdown\n")
+
+        srv = ping_expert.RofsServer(self.workdir)
+
+        # Brace globs and **/** + leading / normalization
+        self.assertEqual(ping_expert._normalize_glob_pattern("/pkg/**/**/**/*.py"), "pkg/**/*.py")
+        text, failed = srv.call_tool("find_files", {"pattern": "/*.{py,ts}"})
+        self.assertFalse(failed, text)
+        self.assertIn("pkg/a.py", text)
+        self.assertIn("pkg/b.ts", text)
+        self.assertNotIn("pkg/c.md", text)
+
+        text, failed = srv.call_tool("find_files", {"pattern": "pkg/**/**/**.{py,ts}"})
+        self.assertFalse(failed, text)
+        self.assertIn("pkg/a.py", text)
+        self.assertIn("pkg/b.ts", text)
+
+        # Pure-Python grep: brace glob + large-file skipped note
+        big_file = os.path.join(self.workdir, "pkg", "huge.py")
+        with open(big_file, "wb") as f:
+            f.write(b"TOKEN\n" * 400)
+        with mock.patch.object(ping_expert.shutil, "which", return_value=None):
+            with mock.patch.object(ping_expert, "ROFS_PYTHON_GREP_MAX_FILE_BYTES", 1000):
+                text, failed = srv.call_tool("grep_files", {"pattern": "TOKEN", "glob": "*.{py,ts}"})
+                self.assertFalse(failed, text)
+                self.assertIn("pkg/a.py:1:", text)
+                self.assertIn("pkg/b.ts:1:", text)
+                self.assertNotIn("pkg/c.md", text)
+                self.assertIn("skipped 1 file >4 MiB", text)
+
+        # Explicit FIFO rejection in both read_file and grep_files (must not hang)
+        if hasattr(os, "mkfifo"):
+            fifo_path = os.path.join(self.workdir, "pipe.fifo")
+            os.mkfifo(fifo_path)
+            text, failed = srv.call_tool("read_file", {"path": "pipe.fifo"})
+            self.assertTrue(failed)
+            self.assertIn("not a regular file", text)
+            text, failed = srv.call_tool("grep_files", {"pattern": "TOKEN", "path": "pipe.fifo"})
+            self.assertTrue(failed)
+            self.assertIn("not a regular file or directory", text)
+            os.unlink(fifo_path)
+
+        # Non-UTF-8 Linux lone surrogate filenames are sanitized cleanly in list_dir, find_files, and _grep_files_python
+        bad_name = "bad_\udcff.py"
+
+        class FakeDirEntry:
+            def __init__(self, name, path):
+                self.name = name
+                self.path = path
+
+            def is_symlink(self):
+                return False
+
+            def is_dir(self, follow_symlinks=False):
+                return False
+
+        class FakeScandir:
+            def __init__(self, items):
+                self.items = items
+
+            def __enter__(self):
+                return iter(self.items)
+
+            def __exit__(self, *exc):
+                return False
+
+        bad_full = os.path.join(self.workdir, bad_name)
+        with mock.patch.object(ping_expert.os, "scandir", return_value=FakeScandir([FakeDirEntry(bad_name, bad_full)])):
+            text, failed = srv.call_tool("list_dir", {"path": "."})
+            self.assertFalse(failed, text)
+            self.assertIn("bad_?.py", text)
+            json.dumps(text).encode("utf-8")  # must be valid UTF-8 JSON
+
+        with mock.patch.object(ping_expert.os, "walk", return_value=[(self.workdir, [], [bad_name])]):
+            text, failed = srv.call_tool("find_files", {"pattern": "*.py"})
+            self.assertFalse(failed, text)
+            self.assertIn("bad_?.py", text)
+            json.dumps(text).encode("utf-8")
+
+        real_file = os.path.join(self.workdir, "pkg", "a.py")
+        with mock.patch.object(ping_expert.shutil, "which", return_value=None):
+            with mock.patch.object(ping_expert.os, "walk", return_value=[(self.workdir, [], [bad_name])]):
+                with mock.patch.object(ping_expert.os.path, "islink", return_value=False):
+                    orig_realpath = os.path.realpath
+                    orig_relpath = os.path.relpath
+                    with mock.patch.object(
+                        ping_expert.os.path, "realpath",
+                        side_effect=lambda p: real_file if p == bad_full else orig_realpath(p),
+                    ):
+                        # Also simulate relpath returning a surrogate path
+                        with mock.patch.object(
+                            ping_expert.os.path, "relpath",
+                            side_effect=lambda p, start=None: bad_name if p == real_file else orig_relpath(p, start),
+                        ):
+                            text, failed = srv.call_tool("grep_files", {"pattern": "TOKEN"})
+                            self.assertFalse(failed, text)
+                            self.assertIn("bad_?.py:1:", text)
+                            json.dumps(text).encode("utf-8")
+
+    def test_codex_probe_symlink_argv0_concurrent_dedup_and_generic_usage_error(self):
+        def clear_probe():
+            with ping_expert._CODEX_SANDBOX_PROBE_LOCK:
+                ping_expert._CODEX_SANDBOX_PROBE_CACHE.clear()
+                ping_expert._CODEX_SANDBOX_PROBE_INFLIGHT.clear()
+
+        self.addCleanup(clear_probe)
+
+        # 1. Symlink shim preserves argv[0] (does not execute realpath target) and deduplicates concurrent misses
+        shim_log = os.path.join(self.tmp, "shim_probe.jsonl")
+        real_shim = os.path.join(self.tmp, "real_target.py")
+        link_shim = os.path.join(self.tmp, "codex_shim")
+        with open(real_shim, "w", encoding="utf-8") as f:
+            f.write(
+                "#!%s\n"
+                "import json, os, sys, time\n"
+                "time.sleep(0.15)\n"
+                "with open(%r, 'a') as out:\n"
+                "    out.write(json.dumps({'argv0': sys.argv[0], 'args': sys.argv[1:], 'cwd': os.getcwd()}) + '\\n')\n"
+                "sys.stderr.write('bwrap: loopback: Failed RTM_NEWADDR: Operation not permitted\\n')\n"
+                "sys.exit(1)\n" % (sys.executable, shim_log)
+            )
+        os.chmod(real_shim, 0o755)
+        os.symlink(real_shim, link_shim)
+
+        clear_probe()
+        results = []
+        barrier = threading.Barrier(3)
+
+        def worker():
+            barrier.wait()
+            results.append(ping_expert.codex_sandbox_broken(codex_bin=link_shim))
+
+        threads = [threading.Thread(target=worker) for _ in range(3)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(timeout=15)
+
+        self.assertEqual(results, [True, True, True])
+        with open(shim_log) as f:
+            entries = [json.loads(line) for line in f]
+        self.assertEqual(len(entries), 1)  # 3 concurrent misses ran exactly 1 probe
+        self.assertEqual(entries[0]["argv0"], link_shim)  # preserved symlink argv[0]!
+        self.assertNotEqual(os.path.realpath(entries[0]["cwd"]), os.path.realpath(tempfile.gettempdir()))
+
+        # 2. Non-'codex' binary usage errors (e.g. 'Usage: custom-shim' / 'requires a subcommand') not misclassified
+        self.assertTrue(ping_expert._is_codex_sandbox_usage_error(2, "error: requires a subcommand\nUsage: my-shim"))
+        self.assertFalse(ping_expert._is_codex_sandbox_usage_error(1, "Usage: something"))
+        clear_probe()
+        with mock.patch.dict(os.environ, {
+            "PING_EXPERT_CODEX_ROFS": "auto",
+            "FAKE_CODEX_SANDBOX_FAIL": "error: 'sandbox' requires a subcommand\nUsage: codex-shim sandbox",
+            "FAKE_CODEX_SANDBOX_EXIT": "2",
+        }):
+            with mock.patch.object(ping_expert.sys, "platform", "linux"):
+                self.assertFalse(ping_expert.codex_use_rofs(codex_bin=self.env["PING_EXPERT_CODEX_BIN"]))
 
 
 if __name__ == "__main__":
