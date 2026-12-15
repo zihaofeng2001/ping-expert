@@ -19,16 +19,15 @@ step and error in Step 10 rather than improvising another way.
 ## Scope: Core vs. Companion Stack
 
 - **Part A (Steps 1–4) — Core `ping-expert` in Pi**: always runs. Installs this
-  repository as a Pi package so Pi exposes `mcp__ping_expert__ask_expert` and
-  `mcp__ping_expert__expert_reply` directly with the right timeouts, prompt rules, and
-  `caller_model` injection.
+  repository as a Pi package so Pi exposes `mcp__ping_expert__ask_expert`,
+  `mcp__ping_expert__expert_reply`, and `mcp__ping_expert__expert_status` directly with
+  the right timeouts, prompt rules, and `caller_model` injection.
 - **Part B (Steps 5–9) — Optional companion stack**: runs **only** when the user's prompt
   asked for the full Pi setup (or explicitly named these pieces):
   - Claude OAuth in Pi via the third-party package `npm:@gotgenes/pi-anthropic-auth`
     (users should review its source and their Anthropic subscription terms before use),
-  - Ponytail (`npm:@dietrichgebert/ponytail`) installed as a filtered package so it stays
-    updated via `pi update` while applying **only** to Astra subagents (never to main Pi
-    sessions or Claude subagents),
+  - Ponytail (`npm:@dietrichgebert/ponytail`) installed as a filtered package that
+    loads **only** for Astra subagents (never for main Pi sessions or Claude subagents),
   - Pi-local `subagent` workers (`codex` on `openai-codex/gpt-6.3-astra:medium`, `fable`
     on `anthropic/claude-fable-5-2:xhigh`, and opt-in `mythos` on
     `anthropic/claude-mythos-5-2:xhigh`).
@@ -119,36 +118,44 @@ update the package or point `REPO_DIR` at a current checkout and note that in St
 If `$AGENT_DIR/mcp.json` exists, inspect it for any `ping-expert` or legacy `ping-claude`
 server entry. Do **not** edit `mcp.json` automatically: a `ping-expert` entry in
 `mcp.json` overrides the extension's registration and its environment settings.
-Python still reads the `repos` map directly. Record any matching entry and report it in Step 10.
+Python still reads the `repos` map and top-level default advisor settings directly.
+Record any matching entry and report it in Step 10.
 
-### 4. Configure `$AGENT_DIR/ping-expert.json` (only if non-default settings are needed)
+### 4. Configure `ping-expert.json` (only if non-default settings are needed)
+
+Resolve the effective config file path once (matching `pi/extension.ts`, where
+`PING_EXPERT_CONFIG` redirects **all** Pi and Python settings when set):
+
+```bash
+CONFIG_FILE="$(python3 -c 'import os, sys; c = (os.environ.get("PING_EXPERT_CONFIG") or "").strip(); print(os.path.abspath(os.path.expanduser(c)) if c else os.path.join(sys.argv[1], "ping-expert.json"))' "$AGENT_DIR")"
+```
 
 `pi/extension.ts` already defaults `PING_EXPERT_WAIT` to `150` and
-`PING_EXPERT_SUBAGENTS` to `off`. Do not create `$AGENT_DIR/ping-expert.json` unless a
-non-default value is actually needed:
+`PING_EXPERT_SUBAGENTS` to `off`. Do not create `$CONFIG_FILE` unless a non-default value
+is actually needed:
 
 - For a **repository-specific panel**, after verifying the requested models and backing
-  up the user file as described below, run
+  up `$CONFIG_FILE` as described below, run
   `python3 "$REPO_DIR/ping_expert.py" set-advisors <specs> --workdir <checkout>`.
   Verify the [repository setting](README.md#choose-the-advisors) with
   `python3 "$REPO_DIR/ping_expert.py" status --workdir <checkout>`.
-  This updates the `repos` map shared with other clients. If `PING_EXPERT_CONFIG` is
-  set, that file holds the map.
+  This updates the `repos` map in `$CONFIG_FILE`, shared with other clients.
 - **Global peer advisor panel**: only if the user asked for a global panel and Step 1
-  verified the requested CLIs/models, set `"PING_EXPERT_ADVISORS"` (as a JSON string
-  array, for example
+  verified the requested CLIs/models, set `"PING_EXPERT_ADVISORS"` in `$CONFIG_FILE` (as
+  a JSON string array, for example
   `["claude:claude-fable-5-2:xhigh", "agy:gemini-4-carbon-high", "codex:gpt-6.3-astra:max"]`,
   or a comma-separated string) — only if neither `PING_EXPERT_ADVISORS` nor legacy
   `PING_EXPERT_SECOND` is already configured.
 - **Built-in Codex subagents (Part A only, no Part B)**: only if the user explicitly asked
   for `ping-expert`'s built-in sandboxed Codex subagents without Part B, and
-  `codex --version` succeeds, set `"PING_EXPERT_SUBAGENTS": "on"` (unless already set).
-- **Conflict check when Part B is running**: check both `$AGENT_DIR/ping-expert.json` and
-  the shell environment variable `PING_EXPERT_SUBAGENTS`. If either enables subagents
-  (`on`/`true`/`1`/`yes`), do **not** silently flip `ping-expert.json`; warn in Step 10
+  `codex --version` succeeds, set `"PING_EXPERT_SUBAGENTS": "on"` in `$CONFIG_FILE`
+  (unless already set).
+- **Conflict check when Part B is running**: check both `$CONFIG_FILE` and the shell
+  environment variable `PING_EXPERT_SUBAGENTS`. If either enables subagents
+  (`on`/`true`/`1`/`yes`), do **not** silently flip `$CONFIG_FILE`; warn in Step 10
   that `PING_EXPERT_SUBAGENTS=on` injects *"Use no other kind of subagent"* into the
   system prompt and conflicts with Pi's local `subagent` tool, so the user should set it
-  to `"off"` (or unset the env var).
+  to `"off"` in `$CONFIG_FILE` (or unset the env var).
 
 Whenever modifying an existing JSON file in this guide:
 1. If no keys would change, skip both backup and write.
@@ -203,8 +210,8 @@ or object form):
 - Keep every other key and every other package untouched, back up before writing, and
   validate JSON afterwards.
 
-This keeps `@dietrichgebert/ponytail` managed by `pi update` while preventing both its
-extension and its 6 skills from loading in main Pi sessions or non-Astra subagents.
+This keeps `@dietrichgebert/ponytail` managed by `pi update --extensions` while preventing
+both its extension and its 6 skills from loading in main Pi sessions or non-Astra subagents.
 
 ### 7. Locate `PI_PKG_DIR` and `NODE_BIN`, and check built-in models
 
@@ -392,7 +399,8 @@ Run:
    ```
 
    Shell `status` and Pi both read `repos` and top-level default advisors from
-   `$AGENT_DIR/ping-expert.json` (with explicit shell environment variables taking precedence).
+   `$CONFIG_FILE` (`$AGENT_DIR/ping-expert.json` unless `PING_EXPERT_CONFIG` is set),
+   with explicit shell environment variables taking precedence.
 
 4. Non-interactive provider auth readiness (never read or print secrets):
 
@@ -418,9 +426,12 @@ Then report to the user:
 - that the user should **start a new `pi` session** (rather than relying on `/reload` in
   an existing session) so package filtering, `models.json`, `extensions/subagent/`, and
   MCP server registration initialize cleanly,
-- that `pi update` updates `ping-expert`, `@gotgenes/pi-anthropic-auth`, and
-  `@dietrichgebert/ponytail` immediately, while `pi/extension.ts` checks at session start
-  whether `$AGENT_DIR/extensions/subagent/`, `agents/*.md`, or `models.json` drifted after
-  a `ping-expert` or Pi upgrade and prints the exact
-  `node "$REPO_DIR/docs/pi-setup/sync-pi-setup.mjs" --agent-dir "$AGENT_DIR" [--pi-package "$PI_PKG_DIR"] --upgrade-only --apply`
-  command (opt out via `"PING_EXPERT_CHECK_DRIFT": "off"` in `$AGENT_DIR/ping-expert.json`).
+- that `pi update git:github.com/zihaofeng2001/ping-expert` updates just the unpinned
+  package and `pi update --extensions` updates all installed packages, including the
+  companion npm packages. Plain `pi update` updates Pi itself, not its packages.
+- If Part B ran, explain that `pi/extension.ts` checks at session start for outdated
+  managed files in `$AGENT_DIR/extensions/subagent/`, `agents/*.md`, and `models.json`.
+  If the warning includes a `sync-pi-setup.mjs --upgrade-only --apply` command, tell the
+  user to run the exact command shown and restart Pi. They can opt out of these checks
+  via `"PING_EXPERT_CHECK_DRIFT": "off"` in `$CONFIG_FILE` (by default
+  `$AGENT_DIR/ping-expert.json`).

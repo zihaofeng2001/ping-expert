@@ -6,7 +6,7 @@ install or sign in to the Claude Code CLI or the Codex CLI yourself: if one is m
 say so and go on as the step tells you.
 
 *(Using Pi instead of Antigravity? See [SETUP_PI.md](SETUP_PI.md) for the agent-runnable
-Pi guide, or [README.md](README.md#connect-your-worker-agent) to install the Pi package
+Pi guide, or [README.md](README.md#quick-setup-with-pi) to install the Pi package
 directly.)*
 
 Steps 3 to 5 change files under `~/.gemini`, which the Antigravity sandbox protects. Ask
