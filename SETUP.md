@@ -27,8 +27,8 @@ appears in `agy models` using a short timeout (for example, 10 seconds via `pyth
   least one of `claude` (Claude Code) or `codex` (Codex CLI) should be installed and signed
   in before continuing.
 - **One of `claude` or `codex` is missing, or `gemini-4-carbon-high` is unavailable**: go
-  on and report the missing CLI/model in step 6 (0.177.1+ was tested for read-only Codex
-  advisors and 0.172.0+ for built-in subagents). Do **not** freeze a narrowed
+  on and report the missing CLI/model in step 6 (0.177.1 and 0.178.0 tested for read-only Codex
+  advisors; 0.172.0 and 0.178.0 for built-in subagents). Do **not** freeze a narrowed
   `PING_EXPERT_ADVISORS` unless the user explicitly asked for fewer experts.
 - **No `codex`**: go on with built-in coding subagents (`run_subagent`, GPT-6.3-Astra
   `medium`) off. Steps 3, 4 and 5 say what that changes.
@@ -60,7 +60,7 @@ call `ping-expert` by its name and do not find it until its directory is on the 
 First run `agy mcp list`. If `ping-expert` or an older `ping-claude` server is listed,
 read its environment variables in `~/.gemini/config/mcp_config.json` (preferring
 `ping-expert` if both are present) so you can carry over any custom settings (such as
-`ADVISORS`, `SECOND`, `MODEL`, `EFFORT`, `WAIT`, `HOME`, `NOTIFY`). Map any `PING_CLAUDE_*` names to
+`ADVISORS`, `PROACTIVE`, `SECOND`, `MODEL`, `EFFORT`, `WAIT`, `HOME`, `NOTIFY`). Map any `PING_CLAUDE_*` names to
 `PING_EXPERT_*` (with `PING_CLAUDE_BIN` becoming `PING_EXPERT_CLAUDE_BIN`). If an existing
 `ping-expert` or `ping-claude` entry is listed in `agy mcp list` but you cannot read its
 environment variables from `mcp_config.json`, stop before modifying that registration and

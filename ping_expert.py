@@ -119,6 +119,19 @@ CODEX_ROFS_ADVISOR_ALLOWED_ITEMS = frozenset({
 CODEX_ADVISOR_ALLOWED_MCP_TOOLS = frozenset({
     "list_mcp_resources", "list_mcp_resource_templates",
 })
+CODEX_ADVISOR_ALLOWED_TOOL_CALLS = frozenset({
+    "exec", "wait",
+})
+CODEX_OPTIONAL_DISABLE_FEATURES = (
+    "view_image",
+    "image_generation",
+    "goals",
+    "sleep_tool",
+    "browser_use",
+    "computer_use",
+    "multi_agent",
+    "multi_agent_v2",
+)
 ROFS_TOOL_NAMES = ("read_file", "list_dir", "find_files", "grep_files")
 ROFS_TOOL_ANNOTATIONS = {
     "readOnlyHint": True,
@@ -139,9 +152,13 @@ ROFS_MAX_WALK_ENTRIES = 50000
 ROFS_LARGE_FILE_SCAN_LIMIT = 8 * 1024 * 1024
 ROFS_PYTHON_GREP_MAX_FILE_BYTES = 4 * 1024 * 1024
 CODEX_SANDBOX_PROBE_TIMEOUT = 10
+CODEX_FEATURES_PROBE_TIMEOUT = 10
 _CODEX_SANDBOX_PROBE_CACHE = {}
 _CODEX_SANDBOX_PROBE_INFLIGHT = {}
 _CODEX_SANDBOX_PROBE_LOCK = threading.Lock()
+_CODEX_FEATURES_PROBE_CACHE = {}
+_CODEX_FEATURES_PROBE_INFLIGHT = {}
+_CODEX_FEATURES_PROBE_LOCK = threading.Lock()
 RECENT = 86400  # seconds: older pings of other branches are not listed to the advisor
 # An error of a CLI that means the network is gone, not that the work is wrong.
 NETWORK_ERROR = re.compile(r"connection|network|reconnect|ECONN|ENOTFOUND|EAI_AGAIN|ETIMEDOUT|EHOSTUNREACH|"
@@ -245,9 +262,12 @@ PANEL_CONTRACT = (
     "risk does not hold."
 )
 
-# When the worker pings without being asked. Left out with PING_EXPERT_PROACTIVE=off.
+# Pi's extension detects PING_EXPERT_PROACTIVE=on via this exact marker in the live ask_expert description.
+PROACTIVE_CHECKPOINT_MARKER = "at these checkpoints"
+
+# When the worker pings without being asked. Used when PING_EXPERT_PROACTIVE=on.
 CHECKPOINTS = (
-    "Also call it on your own, without being asked, at these checkpoints of a longer task. "
+    "Also call it on your own, without being asked, " + PROACTIVE_CHECKPOINT_MARKER + " of a longer task. "
     "Plan: before you commit to a plan or design that spans several files or is hard to "
     "change later. Doubt: when you are choosing between approaches and the evidence does "
     "not settle it, when a second attempt at the same failure has not fixed it, or when you "
@@ -260,6 +280,26 @@ CHECKPOINTS = (
     "Do not stop to ask the user first: ping, decide, and go on. When you pinged on your "
     "own, say so in your report: what you asked, which advisors agreed on what, each advisor's "
     "distinct points by model name, and what you adopted or rejected and why. "
+)
+
+# Default mode (PING_EXPERT_PROACTIVE=off): never ping unprompted; scope pings strictly to the user's request.
+OPT_IN_CHECKPOINTS = (
+    "Call this only when the user asks, whatever the size or risk of the task; mentioning "
+    "ping-expert as a project or topic is not a request. "
+    "If the user asks one specific question or names one specific point to review (for example "
+    "on a plan or final diff), ping only at that requested point. "
+    "If the user asks to involve or ping experts for a task as a whole with no single point "
+    "named (for example 'ping experts for this task' or '让专家参与这个任务'), state in one "
+    "line that expert mode is on for this task, then consult this tool at Plan (before "
+    "committing to a design or approach) and Done (after verification, before reporting "
+    "finished), plus whenever Doubt (evidence does not settle an approach, a second fix "
+    "attempt fails, or you are about to rely on something unverified) or Risk (hard-to-undo, "
+    "data, schema, public interface, security, permissions, concurrency, money, or deploy "
+    "steps) arises — without asking permission again between stages. Batch open questions "
+    "within each stage, skip small mechanical steps and inapplicable Doubt/Risk stages, and "
+    "after fixing Done findings re-ping only if the design changed. This opt-in covers "
+    "follow-ups to that task and ends with it (unrelated later tasks return to zero unprompted "
+    "pings). "
 )
 
 SUBAGENT_CHECKPOINT = (
@@ -283,10 +323,18 @@ ASK_DESCRIPTION = (
     "model name with whether you adopt or reject each and why. If you overrule an advisor, "
     "name each specific risk it raised and say why that risk does not hold. "
     "Pass your own model name in caller_model only when your CLI or system prompt states it, so "
-    "any configured advisor in the same model family is skipped (do not retry a proactive "
-    "checkpoint ping if all configured advisors match your model family). Leave advisors and "
-    "exclude out unless the user names specific advisor(s) to include or omit. If the advisors "
-    "need longer than this call can wait, you get a ticket: call expert_reply to collect the answer."
+    "any configured advisor in the same model family is skipped (do not retry a checkpoint ping "
+    "if all configured advisors match your model family; pass caller_model=\"\" or explicit "
+    "advisors only if the user explicitly asked for that advisor by name). Focus Astra "
+    "(gpt-6.3-astra / codex) on code-related tasks (coding, debugging, architecture or "
+    "implementation review, configs, scripts, tests, CI, and technical codebase docs; keep "
+    "Astra when a task is mixed or unclear). For non-code tasks (such as academic writing, "
+    "prose, or non-code planning/research), do not proactively use Astra: when using the "
+    "repository's configured panel, omit it with exclude: [\"astra\"] unless the user "
+    "explicitly asks for Astra or Codex (and do not retry a checkpoint ping without exclude if "
+    "that leaves no active advisors). Otherwise leave advisors and exclude out unless the user "
+    "names specific advisor(s) to include or omit. If the advisors need longer than this call "
+    "can wait, you get a ticket: call expert_reply to collect the answer."
 )
 
 REPLY_DESCRIPTION = (
@@ -305,7 +353,9 @@ STATUS_DESCRIPTION = (
 
 SUBAGENT_DESCRIPTION = (
     "Hand a coding task to a subagent: a separate coding model, run by the Codex CLI, that "
-    "edits files and runs commands in workdir inside a sandbox. Call this when the user asks "
+    "edits files and runs commands in workdir inside a sandbox. Focus it on code-related "
+    "tasks; do not proactively delegate non-code tasks to it unless the user asks. Call this "
+    "when the user asks "
     "for subagents, or to get independent pieces of work done in parallel while you "
     "orchestrate. The subagent knows nothing about your conversation, so the task must stand "
     "on its own: what to change, where, what done looks like, and what to leave alone. "
@@ -315,7 +365,9 @@ SUBAGENT_DESCRIPTION = (
     "runs in one checkout get in each other's way. To run several at once, start each with wait_seconds 0 "
     "and collect the results with subagent_reply. The result is the subagent's own report, "
     "not a verified fact: check the changes yourself (git diff, tests) before you rely on "
-    "them or tell the user the work is done. To send follow-up work to the same subagent "
+    "them or tell the user the work is done. If the user asked to involve experts for a task, "
+    "call ask_expert once on the combined result after all subagents finish rather than once "
+    "per subagent. To send follow-up work to the same subagent "
     "with its memory intact, pass the session from its result. Leave model and effort out "
     "unless the user names one."
 )
@@ -331,7 +383,8 @@ SUBAGENT_PROMPT = (
     "You are a subagent. Another coding agent, the orchestrator, gives you the task below "
     "and checks your work afterwards; no human reads your reply. Do the task and nothing "
     "beyond it. Do not commit, push, or change files outside this checkout unless the task "
-    "says so. Other subagents may be editing other files in the same repository at the same "
+    "says so. Leave expert consultation to the orchestrator. Other subagents may be editing "
+    "other files in the same repository at the same "
     "time, so leave alone every file that the task does not name or need. If the task "
     "cannot be done as written, stop and say why instead of guessing. End with a short "
     "report: the files you changed, what you ran to check the work and what it showed, and "
@@ -394,8 +447,10 @@ TOOLS = [
                     "type": "array",
                     "items": {"type": "string"},
                     "description": "Optional list of advisor names or backends to omit from the repository's "
-                    "configured panel for this ping (for example [\"astra\"] or [\"codex\"]). Remaining "
-                    "advisors keep automatic same-family skipping. Do not combine with advisors.",
+                    "configured panel for this ping (for example [\"astra\"] on non-code tasks, or "
+                    "[\"codex\"]). Known default advisors/backends already absent from the repository's "
+                    "panel are ignored. Remaining advisors keep automatic same-family skipping. Do not "
+                    "combine with advisors.",
                 },
                 "caller_model": {
                     "type": "string",
@@ -673,16 +728,38 @@ def advisor_effort(requested=None):
     return effort
 
 
-def switch(name, default):
-    value = env(name, default).lower()
+def _parse_switch_value(raw, name):
+    value = str(raw).strip().lower()
     if value not in ("on", "off", "1", "0", "true", "false", "yes", "no"):
         raise AdvisorError("PING_EXPERT_%s must be on or off (got %r)" % (name, value))
     return value in ("on", "1", "true", "yes")
 
 
-def proactive():
-    """Whether the worker is told to ping on its own at checkpoints."""
-    return switch("PROACTIVE", "on")
+def switch(name, default):
+    return _parse_switch_value(env(name, default), name)
+
+
+def proactive_setting(strict_file=False):
+    """Resolve PING_EXPERT_PROACTIVE: process env > user ping-expert.json > default ('off').
+    Returns (enabled_bool, source_label)."""
+    env_val = (os.environ.get("PING_EXPERT_PROACTIVE") or "").strip()
+    if env_val:
+        return _parse_switch_value(env_val, "PROACTIVE"), "PING_EXPERT_PROACTIVE"
+    try:
+        path = repo_config_path()
+        config = read_user_config(path)
+        file_val = _coerce_file_scalar(config.get("PING_EXPERT_PROACTIVE"), "PING_EXPERT_PROACTIVE", path)
+        if file_val is not None:
+            return _parse_switch_value(file_val, "PROACTIVE"), "%s PING_EXPERT_PROACTIVE" % path
+    except AdvisorError:
+        if strict_file:
+            raise
+    return False, "default"
+
+
+def proactive(strict_file=False):
+    """Whether the worker is told to ping on its own at checkpoints (default: off / opt-in)."""
+    return proactive_setting(strict_file=strict_file)[0]
 
 
 def codex_rofs_setting():
@@ -821,6 +898,85 @@ def codex_rofs_status(codex_bin=None):
     return "auto (off)"
 
 
+_ANSI_CSI_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
+
+
+def _parse_codex_features_list(output):
+    """Parse `codex features list` output into non-removed feature names."""
+    features = set()
+    cleaned = _ANSI_CSI_RE.sub("", output or "")
+    for raw_line in cleaned.splitlines():
+        parts = raw_line.split()
+        if len(parts) >= 3 and parts[-1] in ("true", "false"):
+            name = parts[0]
+            stage = " ".join(parts[1:-1]).lower()
+            if stage != "removed" and re.match(r"^[A-Za-z0-9_.-]+$", name):
+                features.add(name)
+    return frozenset(features)
+
+
+def codex_supported_features(codex_bin=None, timeout=None):
+    """Probe once per Codex binary which feature flags `codex features list` supports.
+    Returns frozenset of feature names when known (including empty frozenset only for an
+    older CLI usage error), or None when the probe failed/timed out (never cached)."""
+    exec_path, cache_key = _resolve_codex_bin(codex_bin=codex_bin)
+    if cache_key is None:
+        return None
+    probe_timeout = CODEX_FEATURES_PROBE_TIMEOUT
+    if timeout is not None:
+        probe_timeout = min(probe_timeout, max(0.05, float(timeout)))
+    with _CODEX_FEATURES_PROBE_LOCK:
+        if cache_key in _CODEX_FEATURES_PROBE_CACHE:
+            return _CODEX_FEATURES_PROBE_CACHE[cache_key]
+        holder = _CODEX_FEATURES_PROBE_INFLIGHT.get(cache_key)
+        if holder is None:
+            holder = {"event": threading.Event(), "features": None}
+            _CODEX_FEATURES_PROBE_INFLIGHT[cache_key] = holder
+            is_owner = True
+        else:
+            is_owner = False
+    if not is_owner:
+        if not holder["event"].wait(timeout=probe_timeout):
+            return None
+        return holder["features"]
+
+    features = None
+    cacheable = False
+    try:
+        with tempfile.TemporaryDirectory(prefix="ping-expert-feat-") as probe_cwd:
+            probe_env = advisor_child_env({"NO_COLOR": "1", "CODEX_HOME": probe_cwd})
+            try:
+                code, stdout, stderr = run_cli(
+                    [exec_path, "features", "list"], "", probe_cwd, "Codex",
+                    env=probe_env, timeout=probe_timeout,
+                )
+                if code == 0:
+                    parsed = _parse_codex_features_list(stdout)
+                    if parsed:
+                        features = parsed
+                        cacheable = True
+                elif code is not None:
+                    combined = (stderr or "") + "\n" + (stdout or "")
+                    if _is_codex_sandbox_usage_error(code, combined):
+                        features = frozenset()
+                        cacheable = True
+            except AdvisorError:
+                if STOPPING.is_set():
+                    raise
+            except OSError:
+                pass
+        holder["features"] = features
+        if cacheable:
+            with _CODEX_FEATURES_PROBE_LOCK:
+                _CODEX_FEATURES_PROBE_CACHE[cache_key] = features
+        return features
+    finally:
+        with _CODEX_FEATURES_PROBE_LOCK:
+            if _CODEX_FEATURES_PROBE_INFLIGHT.get(cache_key) is holder:
+                del _CODEX_FEATURES_PROBE_INFLIGHT[cache_key]
+        holder["event"].set()
+
+
 def toml_string(value):
     """Encode a string as a TOML basic string, escaping quotes, backslashes, and control characters."""
     escapes = {
@@ -884,7 +1040,7 @@ def ask_description():
         )
     panel_note = ("Each call selects advisors for the repository containing workdir before "
                   "applying caller_model. These defaults apply only to unmapped repositories. " + panel_note)
-    return ASK_DESCRIPTION % (panel_note, CHECKPOINTS if proactive() else "")
+    return ASK_DESCRIPTION % (panel_note, CHECKPOINTS if proactive() else OPT_IN_CHECKPOINTS)
 
 
 def parse_advisor_spec(token, allow_bare_agy=False, source="PING_EXPERT_ADVISORS"):
@@ -1135,22 +1291,41 @@ def resolve_ping_advisors(configured, advisors=None, exclude=None, model=None, e
     if exclude is not None:
         tokens = _split_tokens(exclude, "exclude")
         excluded_specs = set()
+        default_panel = None
         for tok in tokens:
             sel = parse_selector_token(tok, source="exclude")
             if sel["effort"] is not None:
                 raise AdvisorError("exclude entries cannot specify an effort (got %r)" % sel["raw"])
             matches = match_configured_advisors(configured, sel["backend"], sel["name"])
             if not matches:
+                if default_panel is None:
+                    default_panel = parse_panel(DEFAULT_ADVISORS, "server defaults")
+                if sel["name"] is None and sel["backend"] in ADVISOR_BACKENDS:
+                    continue
+                default_matches = match_configured_advisors(default_panel, sel["backend"], sel["name"])
+                if default_matches:
+                    configured_families = {
+                        (entry["backend"], model_family(entry["model"])[2])
+                        for entry in configured
+                        if model_family(entry["model"])[2]
+                    }
+                    has_sibling = any(
+                        (m["backend"], model_family(m["model"])[2]) in configured_families
+                        for m in default_matches
+                        if model_family(m["model"])[2]
+                    )
+                    if not has_sibling:
+                        continue
                 raise AdvisorError("Excluded advisor %r did not match any configured advisor for this "
                                    "repository (%s)." % (sel["raw"], panel_list))
-            if len(matches) > 1 and sel["name"] is not None:
-                raise AdvisorError("Excluded advisor %r is ambiguous; matches: %s. Name one more specifically." % (
-                    sel["raw"], ", ".join(m["spec"] for m in matches)))
             for match in matches:
                 excluded_specs.add(match["spec"])
         remaining = [entry for entry in configured if entry["spec"] not in excluded_specs]
         if not remaining:
-            raise AdvisorError("All configured advisors for this repository (%s) were excluded." % panel_list)
+            raise AdvisorError(
+                "All configured advisors for this repository (%s) were excluded. Do not retry a "
+                "checkpoint ping without exclude." % panel_list
+            )
         return remaining, False
 
     if advisors is not None:
@@ -3024,7 +3199,7 @@ def _mcp_result_non_empty(result):
     return False
 
 
-def codex_disallowed_item(kind, item, rofs=False):
+def codex_disallowed_item(kind, item, rofs=False, allow_code_mode=True):
     """Return a sanitized diagnostic label if a Codex advisor ThreadItem is disallowed, else None.
     Fails closed on any malformed or non-string fields without raising."""
     if not isinstance(item, dict):
@@ -3034,6 +3209,15 @@ def codex_disallowed_item(kind, item, rofs=False):
     allowed_items = CODEX_ROFS_ADVISOR_ALLOWED_ITEMS if rofs else CODEX_ADVISOR_ALLOWED_ITEMS
     if what in allowed_items:
         return None
+    if what == "tool_call":
+        tool = item.get("tool")
+        t_clean = _clean_diag_token(tool)
+        label = ("tool_call:%s" % t_clean) if t_clean else "tool_call"
+        if isinstance(tool, str) and tool in CODEX_ADVISOR_ALLOWED_TOOL_CALLS:
+            if not allow_code_mode:
+                return label + "(feature-probe-failed)"
+            return None
+        return label
     if what == "mcp_tool_call":
         server, tool, args = item.get("server"), item.get("tool"), item.get("arguments")
         s_clean, t_clean = _clean_diag_token(server), _clean_diag_token(tool)
@@ -3063,11 +3247,25 @@ def run_codex_advisor(model, effort, parts, diff_info, files_lines, workdir, hom
     codex_bin = os.path.expanduser(env("CODEX_BIN", "codex"))
     probe_started = time.monotonic()
     use_rofs = codex_use_rofs(codex_bin=codex_bin)
+    feat_timeout = None
+    if limit:
+        remaining = limit - (time.monotonic() - probe_started)
+        if remaining <= 0:
+            raise AdvisorError("%s did not answer within %s." % (model, limit_name))
+        feat_timeout = remaining
+    supported_features = codex_supported_features(codex_bin=codex_bin, timeout=feat_timeout)
+    allow_code_mode = supported_features is not None
     if limit:
         probe_elapsed = time.monotonic() - probe_started
+        remaining = limit - probe_elapsed
+        if remaining <= 0:
+            raise AdvisorError("%s did not answer within %s." % (model, limit_name))
         if probe_elapsed > 0.05:
-            limit = max(min(5, limit), limit - probe_elapsed)
-    got = {"answer": "", "error": "", "failed": False, "disallowed": "", "proc": None}
+            limit = remaining
+    got = {
+        "final_answer": "", "fallback_answer": "", "commentary": "",
+        "error": "", "failed": False, "disallowed": "", "proc": None,
+    }
 
     def started(proc):
         got["proc"] = proc
@@ -3092,7 +3290,7 @@ def run_codex_advisor(model, effort, parts, diff_info, files_lines, workdir, hom
         elif kind == "error" and "reconnecting" not in str(event.get("message")).lower():
             got["error"] = str(event.get("message") or got["error"])
         elif kind in ("item.started", "item.updated", "item.completed"):
-            bad = codex_disallowed_item(kind, item, rofs=use_rofs)
+            bad = codex_disallowed_item(kind, item, rofs=use_rofs, allow_code_mode=allow_code_mode)
             if bad:
                 got["disallowed"] = bad
                 if got["proc"] and got["proc"].poll() is None:
@@ -3101,7 +3299,13 @@ def run_codex_advisor(model, effort, parts, diff_info, files_lines, workdir, hom
             if kind == "item.completed" and item.get("type") == "agent_message":
                 text = str(item.get("text") or "")
                 if text.strip():
-                    got["answer"] = text
+                    phase = item.get("phase")
+                    if phase == "commentary":
+                        got["commentary"] = text
+                    elif phase == "final_answer":
+                        got["final_answer"] = text
+                    else:
+                        got["fallback_answer"] = text
 
     # Isolated temp dir outside state_dir so neither repo .codex/AGENTS.md nor state_dir/log.jsonl sits nearby.
     cwd = tempfile.mkdtemp(prefix="ping-expert-codex-")
@@ -3112,23 +3316,23 @@ def run_codex_advisor(model, effort, parts, diff_info, files_lines, workdir, hom
                 spill_path = write_spill_file(cwd, ping_id, diff_info["spill_text"], sweep=False)
             except OSError:
                 spill_path = None
+        disabled = ["apps", "plugins", "hooks"]
+        if use_rofs:
+            disabled += ["shell_tool", "unified_exec", "view_image"]
+        for feat in CODEX_OPTIONAL_DISABLE_FEATURES:
+            if supported_features and feat in supported_features and feat not in disabled:
+                disabled.append(feat)
         cmd = [
             codex_bin, "exec",
             "--json", "--skip-git-repo-check",
             "--ephemeral",
             "--ignore-user-config",
             "--ignore-rules",
-            "--disable", "apps",
-            "--disable", "plugins",
-            "--disable", "hooks",
         ]
+        for feat in disabled:
+            cmd += ["--disable", feat]
         if use_rofs:
-            cmd += [
-                "--disable", "shell_tool",
-                "--disable", "unified_exec",
-                "--disable", "view_image",
-                "-c", codex_rofs_mcp_config(workdir, spill_path=spill_path),
-            ]
+            cmd += ["-c", codex_rofs_mcp_config(workdir, spill_path=spill_path)]
         else:
             cmd += ["-c", "mcp_servers={}"]
         cmd += [
@@ -3161,10 +3365,13 @@ def run_codex_advisor(model, effort, parts, diff_info, files_lines, workdir, hom
         raise AdvisorError("%s stopped because it attempted a disallowed tool (%s)." % (model, got["disallowed"]))
     if code is None:
         raise AdvisorError("%s did not answer within %s." % (model, limit_name))
-    if code != 0 or got["failed"] or not got["answer"].strip():
+    answer = got["final_answer"] or got["fallback_answer"]
+    if code != 0 or got["failed"] or not answer.strip():
+        if code == 0 and not got["failed"] and not got["error"] and got["commentary"].strip():
+            raise AdvisorError("%s ended without a final answer." % model)
         detail = (got["error"] or stderr.strip() or stdout.strip() or "no output")[-2000:]
         raise AdvisorError(detail + (NO_NETWORK if NETWORK_ERROR.search(detail) else ""))
-    return {"answer": got["answer"], "model": model, "effort": effort}
+    return {"answer": answer, "model": model, "effort": effort}
 
 
 def consult_claude(spec, parts, diff_info, question, context, workdir, home, thread, branch, on_start,
@@ -3357,10 +3564,18 @@ def ask(question, workdir, thread, context="", paths=(), advisors=None, exclude=
             active.append(spec)
     if not active:
         names = ", ".join(s["label"] for s in skipped)
+        if excluded:
+            ex_names = ", ".join(s["label"] for s in excluded)
+            raise AdvisorError(
+                "All remaining configured advisors (%s; excluded: %s) were skipped because "
+                "caller_model (%s) is in the same model family. Do not retry a checkpoint ping "
+                "without exclude; pass caller_model=\"\" (or explicit advisors) only if the user "
+                "explicitly asked for that advisor by name." % (names, ex_names, caller)
+            )
         raise AdvisorError(
             "All configured advisors (%s) were skipped because caller_model (%s) is in the same "
-            "model family. Do not retry a proactive checkpoint ping; pass caller_model=\"\" (or "
-            "explicit advisors) only if the user explicitly asked to ping anyway." % (names, caller)
+            "model family. Do not retry a checkpoint ping; pass caller_model=\"\" (or explicit "
+            "advisors) only if the user explicitly asked for that advisor by name." % (names, caller)
         )
 
     thread_label = thread_name(thread) if branch else thread
@@ -3553,7 +3768,7 @@ def wrap(reply):
 
 
 def activity(kind, item):
-    """One Codex event in a few words: what the subagent is doing."""
+    """One Codex event in a few words: what the subagent is doing. None preserves the prior note."""
     what = str(item.get("type") or "")
     text = " ".join(str(item.get("command" if what == "command_execution" else "text") or "").split())
     text = text[:160] + ("..." if len(text) > 160 else "")
@@ -3562,7 +3777,14 @@ def activity(kind, item):
             return "running `%s`" % text
         return "ran `%s` (exit code %s)" % (text, item.get("exit_code"))
     if what == "agent_message":
-        return 'said "%s"' % text
+        return ('said "%s"' % text) if text else None
+    if what == "tool_call":
+        tool = _clean_diag_token(item.get("tool"))
+        if tool in CODEX_ADVISOR_ALLOWED_TOOL_CALLS:
+            if kind == "item.completed":
+                return None  # keep the nested command_execution / commentary note intact
+            return "waiting on tool" if tool == "wait" else "running tool `%s`" % tool
+        return ("calling `%s`" % tool) if tool else "tool call"
     return what.replace("_", " ") or "working"
 
 
@@ -3587,7 +3809,10 @@ def delegate(task, workdir, session=None, model=None, effort=None, watch=None):
     prompt = task.strip() if session else "%s\n\nTask:\n%s" % (SUBAGENT_PROMPT, task.strip())
     # If Codex has ping-expert among its own MCP servers, that copy must not hand out
     # subagents again: a subagent does not start subagents.
-    got = {"session": session, "report": "", "error": "", "offline": ""}
+    got = {
+        "session": session, "final_report": "", "fallback_report": "",
+        "commentary": "", "error": "", "offline": "",
+    }
 
     def seen(line):  # one JSON event per line, read as it arrives; the last agent message is the report
         try:
@@ -3610,14 +3835,24 @@ def delegate(task, workdir, session=None, model=None, effort=None, watch=None):
             got["error"] = str(event.get("message") or got["error"])
         elif kind in ("item.started", "item.completed") and item.get("type") not in (None, "error"):
             if kind == "item.completed" and item.get("type") == "agent_message":
-                got["report"] = str(item.get("text") or got["report"])
+                text = str(item.get("text") or "")
+                if text.strip():
+                    phase = item.get("phase")
+                    if phase == "commentary":
+                        got["commentary"] = text
+                    elif phase == "final_answer":
+                        got["final_report"] = text
+                    else:
+                        got["fallback_report"] = text
             got["offline"] = ""  # it works again, so the network is back
             if watch:
                 watch(activity(kind, item), False)
 
     code, _, stderr = run_cli(cmd, prompt, workdir, "Codex",
                               clean_git_env(extra={"PING_EXPERT_SUBAGENTS": "off"}), seen)
-    session, report, error = got["session"], got["report"], got["error"] or got["offline"]
+    session = got["session"]
+    report = got["final_report"] or got["fallback_report"]
+    error = got["error"] or got["offline"]
     # A subagent that stops half-way is not lost: its changes are on disk and its session can go on.
     resume = " To continue it, pass session %s." % session if session else ""
     if code is None:
@@ -3626,9 +3861,15 @@ def delegate(task, workdir, session=None, model=None, effort=None, watch=None):
             "so far is in the checkout.%s" % (
                 " It had lost its network connection and was waiting to reconnect." if got["offline"] else "",
                 resume))
-    if code != 0 or not report:
-        reason = (error or stderr.strip() or "no output")[-2000:]
-        raise AdvisorError(reason + (NO_NETWORK if NETWORK_ERROR.search(reason) else "") + (
+    if code != 0 or not report.strip():
+        if code == 0 and not error and got["commentary"].strip():
+            last_note = " ".join(got["commentary"].split())[:500]
+            reason = 'The subagent ended without a final report (last note: "%s").' % last_note
+            net_note = ""
+        else:
+            reason = (error or stderr.strip() or "no output")[-2000:]
+            net_note = NO_NETWORK if NETWORK_ERROR.search(reason) else ""
+        raise AdvisorError(reason + net_note + (
             " What it changed so far is in the checkout." + resume if session else ""))
     return {"report": report, "session": session, "model": model, "effort": effort}
 
@@ -3669,7 +3910,8 @@ class Job:
                     alarm.start()
                 return
             back, self.offline, self.told = self.told, None, False
-            self.note, self.noted = note, now
+            if note is not None:
+                self.note, self.noted = note, now
             if back:
                 self.news = True
                 self.changed.notify_all()
@@ -3723,7 +3965,7 @@ def format_status(workdir, caller_model=None):
     tools = advisor_tools()
     max_diff = diff_limit()
     subagents = subagent_settings() if subagents_enabled() else None
-    checkpoints = proactive()
+    checkpoints, proactive_source = proactive_setting(strict_file=True)
     codex_fast = switch("CODEX_FAST", "on")
     codex_rofs_setting()  # validate even when no codex advisor is active
 
@@ -3751,7 +3993,7 @@ def format_status(workdir, caller_model=None):
         lines.append("codex rofs: %s" % codex_rofs_status())
     if any(entry["backend"] == "claude" for entry in panel):
         lines.append("tools:      %s" % tools)
-    lines.append("proactive:  %s" % ("on" if checkpoints else "off"))
+    lines.append("proactive:  %s (%s)" % ("on" if checkpoints else "off", proactive_source))
     lines.append("diff limit: %d chars" % max_diff)
     lines.append("subagents:  %s" % ("%s, effort %s, fast %s" % (
         subagents[0], subagents[1], "on" if subagents[2] else "off") if subagents else "off"))
@@ -3879,6 +4121,9 @@ class StdioMcpServer:
     def initialize_instructions(self):
         return None
 
+    def list_tools(self):
+        return self.tools
+
     def send(self, message):
         with self.out_lock:
             try:
@@ -3920,7 +4165,7 @@ class StdioMcpServer:
             elif method == "ping":
                 result = {}
             elif method == "tools/list":
-                result = {"tools": self.tools}
+                result = {"tools": self.list_tools()}
             elif method == "tools/call":
                 raw_args = params.get("arguments")
                 if raw_args is None:
@@ -4737,6 +4982,9 @@ class Server(StdioMcpServer):
     def initialize_instructions(self):
         return ask_description() + ("\n\n" + SUBAGENT_DESCRIPTION if self.subagents else "")
 
+    def list_tools(self):
+        return [dict(TOOLS[0], description=ask_description())] + self.tools[1:]
+
     def call_tool(self, name, args):
         if name == "expert_status":
             workdir = args.get("workdir") or os.getcwd()
@@ -4863,7 +5111,7 @@ def main(argv=None):
         seconds("OFFLINE_AFTER", "20")
         max_diff = diff_limit()
         subagents = subagent_settings() if subagents_enabled() else None
-        checkpoints = proactive()
+        checkpoints, proactive_source = proactive_setting(strict_file=True)
         codex_fast = switch("CODEX_FAST", "on")
         codex_rofs_setting()
         if threading.current_thread() is threading.main_thread():

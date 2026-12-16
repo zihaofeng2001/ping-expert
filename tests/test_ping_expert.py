@@ -1059,23 +1059,59 @@ class PingExpertTest(unittest.TestCase):
             return (client.request("initialize")["result"]["instructions"],
                     client.request("tools/list")["result"]["tools"][0]["description"])
 
+        # Default (PING_EXPERT_PROACTIVE unset -> off / opt-in)
         for text in told(self.client()):
-            self.assertIn("on your own, without being asked", text)
-            self.assertIn("before a step that is hard to undo", text)
-            self.assertNotIn("%s", text)
-        for text in told(self.client(PING_EXPERT_PROACTIVE="off")):
             self.assertNotIn("on your own", text)
+            self.assertNotIn(ping_expert.PROACTIVE_CHECKPOINT_MARKER, text)
+            self.assertIn("Call this only when the user asks, whatever the size or risk of the task", text)
+            self.assertIn("If the user asks one specific question or names one specific point to review", text)
+            self.assertIn("If the user asks to involve or ping experts for a task as a whole", text)
             self.assertIn("Call this when the user asks you to ping an expert, ping Claude, or wants a second opinion",
                           text)
             self.assertNotIn("%s", text)
 
-        report, _ = self.subagent_client().tool("run_subagent", task="t", workdir=self.workdir)
-        self.assertIn("call ask_expert once on the combined result", report)
-        report, _ = self.subagent_client(PING_EXPERT_PROACTIVE="off").tool(
-            "run_subagent", task="t", workdir=self.workdir)
-        self.assertNotIn("ask_expert", report)
+        # Explicit PING_EXPERT_PROACTIVE=on enables automatic checkpoints
+        for text in told(self.client(PING_EXPERT_PROACTIVE="on")):
+            self.assertIn("on your own, without being asked", text)
+            self.assertIn(ping_expert.PROACTIVE_CHECKPOINT_MARKER, text)
+            self.assertIn("before a step that is hard to undo", text)
+            self.assertNotIn("%s", text)
 
-        self.assertIn("proactive:  on", self.cli("status").stdout)
+        # Subagent wrap_report omits SUBAGENT_CHECKPOINT by default (off) and includes it when on
+        report, _ = self.subagent_client().tool("run_subagent", task="t", workdir=self.workdir)
+        self.assertNotIn("ask_expert", report)
+        report, _ = self.subagent_client(PING_EXPERT_PROACTIVE="on").tool(
+            "run_subagent", task="t", workdir=self.workdir)
+        self.assertIn("call ask_expert once on the combined result", report)
+
+        # Status shows default off + source, and resolves env > ping-expert.json > default
+        self.assertIn("proactive:  off (default)", self.cli("status").stdout)
+        self.assertIn("proactive:  on (PING_EXPERT_PROACTIVE)",
+                      self.cli("status", PING_EXPERT_PROACTIVE="on").stdout)
+
+        cfg_path = os.path.join(self.tmp, "proactive.json")
+        with open(cfg_path, "w") as f:
+            json.dump({"PING_EXPERT_PROACTIVE": "on"}, f)
+        self.assertIn("proactive:  on (%s PING_EXPERT_PROACTIVE)" % os.path.realpath(cfg_path),
+                      self.cli("status", PING_EXPERT_CONFIG=cfg_path).stdout)
+        self.assertIn("proactive:  off (PING_EXPERT_PROACTIVE)",
+                      self.cli("status", PING_EXPERT_CONFIG=cfg_path, PING_EXPERT_PROACTIVE="off").stdout)
+
+        # Dynamic tools/list picks up ping-expert.json changes without restarting serve
+        dyn_client = self.client(PING_EXPERT_CONFIG=cfg_path)
+        self.assertIn(ping_expert.PROACTIVE_CHECKPOINT_MARKER,
+                      dyn_client.request("tools/list")["result"]["tools"][0]["description"])
+        with open(cfg_path, "w") as f:
+            json.dump({"PING_EXPERT_PROACTIVE": False}, f)
+        self.assertNotIn(ping_expert.PROACTIVE_CHECKPOINT_MARKER,
+                         dyn_client.request("tools/list")["result"]["tools"][0]["description"])
+
+        # Corrupt/invalid value in ping-expert.json fails closed in status; invalid env fails fast in serve
+        with open(cfg_path, "w") as f:
+            json.dump({"PING_EXPERT_PROACTIVE": "sometimes"}, f)
+        bad_file = self.cli("status", PING_EXPERT_CONFIG=cfg_path)
+        self.assertEqual(bad_file.returncode, 1)
+        self.assertIn("PING_EXPERT_PROACTIVE must be on or off", bad_file.stderr)
         run = self.cli("serve", PING_EXPERT_PROACTIVE="sometimes")
         self.assertEqual(run.returncode, 1)
         self.assertIn("PING_EXPERT_PROACTIVE must be on or off", run.stderr)
@@ -2799,8 +2835,9 @@ class PingExpertTest(unittest.TestCase):
         with open(os.path.join(root, "package.json"), encoding="utf-8") as f:
             manifest = json.load(f)
         self.assertEqual(manifest["version"], ping_expert.__version__)
-        # Pi's extension detects PING_EXPERT_PROACTIVE from the live tool description phrase.
-        self.assertIn("at these checkpoints", ping_expert.CHECKPOINTS)
+        # Pi's extension detects PING_EXPERT_PROACTIVE=on from this exact marker in the live tool description.
+        self.assertIn(ping_expert.PROACTIVE_CHECKPOINT_MARKER, ping_expert.CHECKPOINTS)
+        self.assertNotIn(ping_expert.PROACTIVE_CHECKPOINT_MARKER, ping_expert.OPT_IN_CHECKPOINTS)
         extensions = manifest.get("pi", {}).get("extensions", [])
         self.assertTrue(extensions)
         for rel in extensions:
@@ -3671,6 +3708,346 @@ class PingExpertTest(unittest.TestCase):
         }):
             with mock.patch.object(ping_expert.sys, "platform", "linux"):
                 self.assertFalse(ping_expert.codex_use_rofs(codex_bin=self.env["PING_EXPERT_CODEX_BIN"]))
+
+    def test_codex_0178_tool_call_allowlist_and_features_probe(self):
+        # 1. tool_call allowlist: exec and wait allowed in both modes; other tools and malformed items fail closed
+        for rofs in (False, True):
+            for kind in ("item.started", "item.updated", "item.completed"):
+                self.assertIsNone(ping_expert.codex_disallowed_item(kind, {"type": "tool_call", "tool": "exec"}, rofs=rofs))
+                self.assertIsNone(ping_expert.codex_disallowed_item(kind, {"type": "tool_call", "tool": "wait"}, rofs=rofs))
+            self.assertEqual(
+                ping_expert.codex_disallowed_item("item.completed", {"type": "tool_call", "tool": "collaborationlist_agents"}, rofs=rofs),
+                "tool_call:collaborationlist_agents",
+            )
+            self.assertEqual(
+                ping_expert.codex_disallowed_item("item.completed", {"type": "tool_call", "tool": "list_agent_models"}, rofs=rofs),
+                "tool_call:list_agent_models",
+            )
+            self.assertEqual(
+                ping_expert.codex_disallowed_item("item.started", {"type": "tool_call"}, rofs=rofs),
+                "tool_call",
+            )
+            self.assertEqual(
+                ping_expert.codex_disallowed_item("item.updated", {"type": "tool_call", "tool": ["exec"]}, rofs=rofs),
+                "tool_call",
+            )
+            self.assertEqual(
+                ping_expert.codex_disallowed_item("item.started", {"type": "tool_call", "tool": 123}, rofs=rofs),
+                "tool_call",
+            )
+
+        # 2. _parse_codex_features_list handles multi-word stages, ANSI escapes, and ignores removed features
+        sample_features = "\n".join([
+            "apps                                     stable             true",
+            "apply_patch_freeform                     removed            false",
+            "\x1b[32mimage_generation\x1b[0m                         stable             \x1b[1mtrue\x1b[0m",
+            "goals                                    stable             true",
+            "code_mode_host                           under development  true",
+            "multi_agent                              deprecated         true",
+            "view_image                               stable             true",
+            "sleep_tool                               stable             true",
+        ])
+        parsed = ping_expert._parse_codex_features_list(sample_features)
+        self.assertIn("image_generation", parsed)
+        self.assertIn("goals", parsed)
+        self.assertIn("code_mode_host", parsed)
+        self.assertIn("multi_agent", parsed)
+        self.assertNotIn("apply_patch_freeform", parsed)
+
+        # 3. Cached features probe passes NO_COLOR/isolated CODEX_HOME, handles failure/usage/timeout cleanly
+        feat_log = os.path.join(self.tmp, "features_probe.jsonl")
+        fake_codex_bin = self.env["PING_EXPERT_CODEX_BIN"]
+
+        def clear_feat_cache():
+            with ping_expert._CODEX_FEATURES_PROBE_LOCK:
+                ping_expert._CODEX_FEATURES_PROBE_CACHE.clear()
+                ping_expert._CODEX_FEATURES_PROBE_INFLIGHT.clear()
+
+        self.addCleanup(clear_feat_cache)
+        clear_feat_cache()
+        # Transient non-zero exit returns None and is NOT cached; subsequent call succeeds and caches
+        with mock.patch.dict(os.environ, {
+            "FAKE_CODEX_FEATURES_LOG": feat_log,
+            "FAKE_CODEX_FEATURES_EXIT": "1",
+            "FAKE_CODEX_FEATURES_STDERR": "transient error",
+        }):
+            self.assertIsNone(ping_expert.codex_supported_features(codex_bin=fake_codex_bin))
+        with mock.patch.dict(os.environ, {
+            "FAKE_CODEX_FEATURES_LOG": feat_log,
+            "FAKE_CODEX_FEATURES": sample_features,
+        }):
+            first = ping_expert.codex_supported_features(codex_bin=fake_codex_bin)
+            second = ping_expert.codex_supported_features(codex_bin=fake_codex_bin)
+            self.assertEqual(first, second)
+            self.assertIn("image_generation", first)
+        with open(feat_log) as f:
+            entries = [json.loads(line) for line in f]
+        self.assertEqual(len(entries), 2)  # 1 failed (uncached) + 1 succeeded (cached)
+        self.assertEqual(entries[1]["no_color"], "1")
+        self.assertEqual(os.path.realpath(entries[1]["codex_home"]), os.path.realpath(entries[1]["cwd"]))
+
+        # Old CLI usage error (exit 2 + Usage:) caches empty frozenset
+        clear_feat_cache()
+        usage_log = os.path.join(self.tmp, "features_usage.jsonl")
+        with mock.patch.dict(os.environ, {
+            "FAKE_CODEX_FEATURES_LOG": usage_log,
+            "FAKE_CODEX_FEATURES_EXIT": "2",
+            "FAKE_CODEX_FEATURES_STDERR": "error: unrecognized subcommand 'features'\nUsage: codex",
+        }):
+            self.assertEqual(ping_expert.codex_supported_features(codex_bin=fake_codex_bin), frozenset())
+            self.assertEqual(ping_expert.codex_supported_features(codex_bin=fake_codex_bin), frozenset())
+        with open(usage_log) as f:
+            self.assertEqual(len(f.readlines()), 1)
+
+        # Unparseable/empty output returns None (uncached) and fails closed on tool_call:exec
+        clear_feat_cache()
+        with mock.patch.dict(os.environ, {"FAKE_CODEX_FEATURES_EMPTY": "1"}):
+            self.assertIsNone(ping_expert.codex_supported_features(codex_bin=fake_codex_bin))
+        self.assertEqual(
+            ping_expert.codex_disallowed_item("item.started", {"type": "tool_call", "tool": "exec"}, allow_code_mode=False),
+            "tool_call:exec(feature-probe-failed)",
+        )
+        # Timeout bounds the probe and returns None (uncached)
+        clear_feat_cache()
+        with mock.patch.dict(os.environ, {"FAKE_CODEX_FEATURES_SLEEP": "5"}):
+            t0 = time.monotonic()
+            self.assertIsNone(ping_expert.codex_supported_features(codex_bin=fake_codex_bin, timeout=0.2))
+            self.assertLess(time.monotonic() - t0, 3.0)
+        clear_feat_cache()
+
+        # End-to-end standard mode with 0.178.0 Code Mode events + final_answer precedence over unphased/commentary
+        codex_log = os.path.join(self.tmp, "codex_0178.jsonl")
+        events_ok = [
+            {"type": "item.completed", "item": {"id": "i0", "type": "agent_message", "text": "Checking files...", "phase": "commentary"}},
+            {"type": "item.started", "item": {"id": "i1", "type": "tool_call", "tool": "exec"}},
+            {"type": "item.started", "item": {"id": "i2", "type": "command_execution", "command": "cat a.py", "status": "in_progress"}},
+            {"type": "item.completed", "item": {"id": "i2", "type": "command_execution", "command": "cat a.py", "exit_code": 0, "status": "completed"}},
+            {"type": "item.completed", "item": {"id": "i1", "type": "tool_call", "tool": "exec"}},
+            {"type": "item.completed", "item": {"id": "i3", "type": "tool_call", "tool": "wait"}},
+            {"type": "item.completed", "item": {"id": "i4", "type": "agent_message", "text": "FINAL VERDICT", "phase": "final_answer"}},
+            {"type": "item.completed", "item": {"id": "i5", "type": "agent_message", "text": "Unphased trailing"}},
+            {"type": "item.completed", "item": {"id": "i6", "type": "agent_message", "text": "Trailing note", "phase": "commentary"}},
+        ]
+        client = self.client(
+            PING_EXPERT_ADVISORS="codex:gpt-6.3-astra:max",
+            PING_EXPERT_CODEX_ROFS="off",
+            FAKE_CODEX_ADVISOR_LOG=codex_log,
+            FAKE_CODEX_FEATURES=sample_features,
+            FAKE_CODEX_EVENTS=json.dumps(events_ok),
+            FAKE_CODEX_NO_DEFAULT_REPLY="1",
+        )
+        text, failed = client.tool("ask_expert", question="code-mode ok", workdir=self.workdir)
+        self.assertFalse(failed, text)
+        self.assertIn("FINAL VERDICT", text)
+        self.assertNotIn("Unphased trailing", text)
+        self.assertNotIn("Trailing note", text)
+        with open(codex_log) as f:
+            args = json.loads(f.readline())["args"]
+        for feat in ("apps", "plugins", "hooks", "view_image", "image_generation", "goals", "sleep_tool", "multi_agent"):
+            found = [i for i, a in enumerate(args) if a == "--disable" and args[i + 1] == feat]
+            self.assertEqual(len(found), 1, "expected --disable %s once in %r" % (feat, args))
+
+        # Failed feature probe fails closed on Code Mode tool_call:exec end-to-end
+        probe_fail_client = self.client(
+            PING_EXPERT_ADVISORS="codex:gpt-6.3-astra:max",
+            PING_EXPERT_CODEX_ROFS="off",
+            FAKE_CODEX_FEATURES_EXIT="1",
+            FAKE_CODEX_EVENTS=json.dumps([{"type": "item.started", "item": {"id": "i1", "type": "tool_call", "tool": "exec"}}]),
+            FAKE_CODEX_HANG_AFTER_EVENTS="1",
+        )
+        text, failed = probe_fail_client.tool("ask_expert", question="probe fail", workdir=self.workdir)
+        self.assertTrue(failed, text)
+        self.assertIn("tool_call:exec(feature-probe-failed)", text)
+
+        # ROFS mode: exec + rofs mcp_tool_call succeeds and does not duplicate --disable view_image
+        rofs_log = os.path.join(self.tmp, "codex_0178_rofs.jsonl")
+        rofs_events_ok = [
+            {"type": "item.started", "item": {"id": "r1", "type": "tool_call", "tool": "exec"}},
+            {"type": "item.completed", "item": {"id": "r2", "type": "mcp_tool_call", "server": "rofs", "tool": "read_file", "arguments": {"path": "a.py"}}},
+            {"type": "item.completed", "item": {"id": "r1", "type": "tool_call", "tool": "exec"}},
+            {"type": "item.completed", "item": {"id": "r3", "type": "agent_message", "text": "ROFS FINAL", "phase": "final_answer"}},
+        ]
+        rofs_client = self.client(
+            PING_EXPERT_ADVISORS="codex:gpt-6.3-astra:max",
+            PING_EXPERT_CODEX_ROFS="on",
+            FAKE_CODEX_ADVISOR_LOG=rofs_log,
+            FAKE_CODEX_FEATURES=sample_features,
+            FAKE_CODEX_EVENTS=json.dumps(rofs_events_ok),
+            FAKE_CODEX_NO_DEFAULT_REPLY="1",
+        )
+        text, failed = rofs_client.tool("ask_expert", question="rofs ok", workdir=self.workdir)
+        self.assertFalse(failed, text)
+        self.assertIn("ROFS FINAL", text)
+        with open(rofs_log) as f:
+            rofs_args = json.loads(f.readline())["args"]
+        for feat in ("apps", "plugins", "hooks", "shell_tool", "unified_exec", "view_image",
+                     "image_generation", "goals", "sleep_tool", "multi_agent"):
+            found = [i for i, a in enumerate(rofs_args) if a == "--disable" and rofs_args[i + 1] == feat]
+            self.assertEqual(len(found), 1, "expected --disable %s once in rofs %r" % (feat, rofs_args))
+
+        rofs_events_bad_cmd = [
+            {"type": "item.started", "item": {"id": "r1", "type": "tool_call", "tool": "exec"}},
+            {"type": "item.started", "item": {"id": "r2", "type": "command_execution", "command": "ls"}},
+        ]
+        rofs_bad = self.client(
+            PING_EXPERT_ADVISORS="codex:gpt-6.3-astra:max",
+            PING_EXPERT_CODEX_ROFS="on",
+            FAKE_CODEX_EVENTS=json.dumps(rofs_events_bad_cmd),
+            FAKE_CODEX_HANG_AFTER_EVENTS="1",
+        )
+        text, failed = rofs_bad.tool("ask_expert", question="rofs bad cmd", workdir=self.workdir)
+        self.assertTrue(failed, text)
+        self.assertIn("command_execution", text)
+
+        # Disallowed tool_call aborts with tool_call:<name>
+        bad_tool_call = [
+            {"type": "item.completed", "item": {"id": "b1", "type": "tool_call", "tool": "collaborationlist_agents"}},
+        ]
+        bad_tc_client = self.client(
+            PING_EXPERT_ADVISORS="codex:gpt-6.3-astra:max",
+            PING_EXPERT_CODEX_ROFS="off",
+            FAKE_CODEX_EVENTS=json.dumps(bad_tool_call),
+            FAKE_CODEX_HANG_AFTER_EVENTS="1",
+        )
+        text, failed = bad_tc_client.tool("ask_expert", question="bad tc", workdir=self.workdir)
+        self.assertTrue(failed, text)
+        self.assertIn("tool_call:collaborationlist_agents", text)
+
+        # Commentary-only advisor run returns a clean error instead of raw JSONL
+        commentary_only = [
+            {"type": "item.completed", "item": {"id": "c0", "type": "agent_message", "text": "Let me inspect that.", "phase": "commentary"}},
+        ]
+        comm_client = self.client(
+            PING_EXPERT_ADVISORS="codex:gpt-6.3-astra:max",
+            PING_EXPERT_CODEX_ROFS="off",
+            FAKE_CODEX_EVENTS=json.dumps(commentary_only),
+            FAKE_CODEX_NO_DEFAULT_REPLY="1",
+        )
+        text, failed = comm_client.tool("ask_expert", question="comm only", workdir=self.workdir)
+        self.assertTrue(failed, text)
+        self.assertIn("ended without a final answer", text)
+        self.assertNotIn("thread.started", text)
+
+    def test_codex_0178_subagent_commentary_and_activity_notes(self):
+        # activity(): preserves prior note on outer exec/wait completion and empty agent_message
+        self.assertEqual(ping_expert.activity("item.started", {"type": "tool_call", "tool": "exec"}), "running tool `exec`")
+        self.assertEqual(ping_expert.activity("item.started", {"type": "tool_call", "tool": "wait"}), "waiting on tool")
+        self.assertIsNone(ping_expert.activity("item.completed", {"type": "tool_call", "tool": "exec"}))
+        self.assertIsNone(ping_expert.activity("item.completed", {"type": "tool_call", "tool": "wait"}))
+        self.assertIsNone(ping_expert.activity("item.started", {"type": "agent_message", "text": ""}))
+        self.assertEqual(ping_expert.activity("item.completed", {"type": "tool_call", "tool": "foo"}), "calling `foo`")
+
+        # Job.see(None, False) keeps both note and noted timestamp unchanged
+        job = ping_expert.Job("t1", "The subagent", self.workdir)
+        job.see("ran `pytest` (exit code 0)", False)
+        prev_noted = job.noted
+        time.sleep(0.02)
+        job.see(None, False)
+        self.assertEqual(job.note, "ran `pytest` (exit code 0)")
+        self.assertEqual(job.noted, prev_noted)
+
+        # Subagent with commentary + final_answer + unphased/trailing commentary returns final_answer
+        sub_ok = [
+            {"type": "item.completed", "item": {"id": "s0", "type": "agent_message", "text": "Starting edit.", "phase": "commentary"}},
+            {"type": "item.started", "item": {"id": "s1", "type": "tool_call", "tool": "exec"}},
+            {"type": "item.completed", "item": {"id": "s1", "type": "tool_call", "tool": "exec"}},
+            {"type": "item.completed", "item": {"id": "s2", "type": "agent_message", "text": "SUBAGENT FINAL", "phase": "final_answer"}},
+            {"type": "item.completed", "item": {"id": "s3", "type": "agent_message", "text": "Unphased trailing"}},
+            {"type": "item.completed", "item": {"id": "s4", "type": "agent_message", "text": "Trailing note", "phase": "commentary"}},
+        ]
+        client = self.client(
+            PING_EXPERT_SUBAGENTS="on",
+            FAKE_SUBAGENT_EVENTS=json.dumps(sub_ok),
+            FAKE_CODEX_NO_DEFAULT_REPLY="1",
+        )
+        text, failed = client.tool("run_subagent", task="edit foo", workdir=self.workdir)
+        self.assertFalse(failed, text)
+        self.assertIn("SUBAGENT FINAL", text)
+        self.assertNotIn("Unphased trailing", text)
+        self.assertNotIn("Trailing note", text)
+
+        # Commentary-only subagent run includes last commentary + resume session and does not trigger NO_NETWORK
+        sub_comm = [
+            {"type": "item.completed", "item": {"id": "s0", "type": "agent_message", "text": "Updating the connection pool.", "phase": "commentary"}},
+        ]
+        comm_client = self.client(
+            PING_EXPERT_SUBAGENTS="on",
+            FAKE_SUBAGENT_EVENTS=json.dumps(sub_comm),
+            FAKE_CODEX_NO_DEFAULT_REPLY="1",
+        )
+        text, failed = comm_client.tool("run_subagent", task="edit bar", workdir=self.workdir)
+        self.assertTrue(failed, text)
+        self.assertIn("ended without a final report", text)
+        self.assertIn("Updating the connection pool.", text)
+        self.assertIn("pass session", text)
+        self.assertNotIn("lost network connection", text)
+
+    def test_exclude_astra_idempotent_multi_match_and_empty_active_guidance(self):
+        # 1. Known default advisor/backend ("astra", "codex") is an idempotent no-op when absent from repo panel
+        config = os.path.join(self.tmp, "no_astra.json")
+        with open(config, "w") as f:
+            json.dump({"repos": {self.workdir: ["claude:claude-fable-5-2:xhigh", "agy:gemini-4-carbon-high"]}}, f)
+        client = self.client(PING_EXPERT_CONFIG=config, PING_EXPERT_ADVISORS="")
+        text, failed = client.tool("ask_expert", question="writing review", workdir=self.workdir, exclude=["astra"])
+        self.assertFalse(failed, text)
+        self.assertIn("claude-fable-5-2", text)
+        self.assertIn("gemini-4-carbon-high", text)
+
+        # Typo still fails closed even on a repo without Astra
+        text, failed = client.tool("ask_expert", question="typo", workdir=self.workdir, exclude=["asttra"])
+        self.assertTrue(failed, text)
+        self.assertIn("did not match", text)
+
+        # Versioned default exclude must NOT silently ignore a sibling version/alias in the panel
+        with open(config, "w") as f:
+            json.dump({"repos": {self.workdir: ["claude:fable:high", "codex:gpt-6.2-astra:max"]}}, f)
+        text, failed = client.tool("ask_expert", question="ver astra", workdir=self.workdir, exclude=["gpt-6.3-astra"])
+        self.assertTrue(failed, text)
+        self.assertIn("did not match", text)
+        text, failed = client.tool("ask_expert", question="ver fable", workdir=self.workdir, exclude=["claude-fable-5-2"])
+        self.assertTrue(failed, text)
+        self.assertIn("did not match", text)
+
+        # 2. Multiple Astra versions in one panel are all dropped by exclude=["astra"] (no ambiguity error)
+        with open(config, "w") as f:
+            json.dump({"repos": {self.workdir: [
+                "claude:claude-fable-5-2:xhigh",
+                "codex:gpt-6.2-astra:high",
+                "codex:gpt-6.3-astra:max",
+            ]}}, f)
+        text, failed = client.tool("ask_expert", question="drop both peers", workdir=self.workdir, exclude=["astra"])
+        self.assertFalse(failed, text)
+        self.assertIn("claude-fable-5-2", text)
+        self.assertNotIn("gpt-6.2-astra", text)
+        self.assertNotIn("gpt-6.3-astra", text)
+
+        # 3. exclude=["astra"] + same-family caller_model leaving zero active mentions excluded & warns not to retry
+        with open(config, "w") as f:
+            json.dump({"repos": {self.workdir: [
+                "agy:gemini-4-carbon-high",
+                "codex:gpt-6.3-astra:max",
+            ]}}, f)
+        text, failed = client.tool("ask_expert", question="all gone", workdir=self.workdir,
+                                   exclude=["astra"], caller_model="Gemini 4 Carbon (High)")
+        self.assertTrue(failed, text)
+        self.assertIn("excluded:", text)
+        self.assertIn("gpt-6.3-astra", text)
+        self.assertIn("without exclude", text)
+
+        # 4. All configured advisors excluded warns not to retry a proactive checkpoint ping without exclude
+        with open(config, "w") as f:
+            json.dump({"repos": {self.workdir: ["codex:gpt-6.3-astra:max"]}}, f)
+        text, failed = client.tool("ask_expert", question="only astra", workdir=self.workdir, exclude=["astra"])
+        self.assertTrue(failed, text)
+        self.assertIn("were excluded", text)
+        self.assertIn("without exclude", text)
+
+        # 5. ask_description() carries the code-focused Astra guidance (isolated from host config)
+        with mock.patch.dict(os.environ, self.env, clear=True):
+            desc = ping_expert.ask_description()
+        self.assertIn("Focus Astra", desc)
+        self.assertIn('exclude: ["astra"]', desc)
+        self.assertNotIn("proactive checkpoint ping", desc)
 
 
 if __name__ == "__main__":

@@ -64,7 +64,7 @@ describe("loadConfigFile & resolveConfig", () => {
 			const resolved = resolveConfig({ agentDir: dir, processEnv: {} });
 			assert.equal(resolved.waitSeconds, DEFAULT_WAIT_SECONDS);
 			assert.equal(resolved.timeoutSeconds, 180);
-			assert.equal(resolved.proactive, true);
+			assert.equal(resolved.proactive, false);
 			assert.equal(resolved.subagents, false);
 			assert.deepEqual(resolved.warnings, []);
 			assert.equal(resolved.mcpConfig.command, "python3");
@@ -283,6 +283,9 @@ describe("buildPromptSection & extension lifecycle", () => {
 		assert.match(withBoth, /mcp__ping_expert__ask_expert/);
 		assert.match(withBoth, /mcp__ping_expert__expert_status/);
 		assert.match(withBoth, /exclude/);
+		assert.match(withBoth, /Focus Astra/);
+		assert.match(withBoth, /non-code tasks/);
+		assert.match(withBoth, /do not proactively delegate non-code tasks/);
 		assert.match(withBoth, /mcp__ping_expert__run_subagent/);
 		assert.match(withBoth, /at these checkpoints/);
 		assert.match(withBoth, /on the combined result/);
@@ -291,7 +294,11 @@ describe("buildPromptSection & extension lifecycle", () => {
 
 		const noProactive = buildPromptSection({ proactive: false, subagents: true });
 		assert.doesNotMatch(noProactive, /at these checkpoints/);
-		assert.doesNotMatch(noProactive, /on the combined result/);
+		assert.doesNotMatch(noProactive, /proactive checkpoint ping/);
+		assert.match(noProactive, /only when the user asks, whatever the size or risk/);
+		assert.match(noProactive, /one specific question or names one specific point/);
+		assert.match(noProactive, /for a task as a whole/);
+		assert.match(noProactive, /if the user asked to involve experts for this task, call `mcp__ping_expert__ask_expert` once on the combined result/);
 		assert.match(noProactive, /mcp__ping_expert__run_subagent/);
 
 		const noSubagents = buildPromptSection({ proactive: true, subagents: false });
@@ -337,10 +344,11 @@ describe("buildPromptSection & extension lifecycle", () => {
 			assert.equal(registered?.config.exposure, "direct");
 			assert.equal(registered?.config.timeout, 180);
 
-			// Prompt 1 before direct tools connect: fallback active because /mcp exists
+			// Prompt 1 before direct tools connect: fallback active (default opt-in, no proactive marker)
 			const sections: Record<string, string> = {};
 			handlers.get("before_agent_start")?.({ systemPromptOptions: { sections } }, {});
 			assert.ok(sections.ping_expert);
+			assert.doesNotMatch(sections.ping_expert, /at these checkpoints/);
 
 			// Prompt 2 if server never connected (e.g. disabled in mcp.json): section removed
 			handlers.get("before_agent_start")?.({ systemPromptOptions: { sections } }, {});
@@ -355,6 +363,14 @@ describe("buildPromptSection & extension lifecycle", () => {
 			assert.ok(sections.ping_expert);
 			assert.doesNotMatch(sections.ping_expert, /at these checkpoints/);
 			assert.match(sections.ping_expert, /mcp__ping_expert__run_subagent/);
+
+			// Server override turning proactive on in live description switches prompt section to proactive
+			allTools = [
+				{ name: ASK_TOOL, exposure: "direct", description: "Also call it on your own at these checkpoints." },
+			];
+			handlers.get("before_agent_start")?.({ systemPromptOptions: { sections } }, {});
+			assert.ok(sections.ping_expert);
+			assert.match(sections.ping_expert, /at these checkpoints/);
 
 			// Overridden to codemode or hidden: section removed
 			allTools = [{ name: ASK_TOOL, exposure: "codemode", description: "Ask at these checkpoints" }];

@@ -20,6 +20,33 @@ import time
 import uuid
 
 args = sys.argv[1:]
+if args and args[0] == "features":
+    feat_log = os.environ.get("FAKE_CODEX_FEATURES_LOG")
+    if feat_log:
+        with open(feat_log, "a") as f:
+            f.write(json.dumps({
+                "args": args, "cwd": os.getcwd(),
+                "no_color": os.environ.get("NO_COLOR"),
+                "codex_home": os.environ.get("CODEX_HOME"),
+            }) + "\n")
+    feat_sleep = float(os.environ.get("FAKE_CODEX_FEATURES_SLEEP", "0"))
+    if feat_sleep:
+        time.sleep(feat_sleep)
+    feat_err = os.environ.get("FAKE_CODEX_FEATURES_STDERR")
+    if feat_err:
+        sys.stderr.write(feat_err + "\n")
+    feat_exit = int(os.environ.get("FAKE_CODEX_FEATURES_EXIT", "0"))
+    if feat_exit == 0 and not os.environ.get("FAKE_CODEX_FEATURES_EMPTY"):
+        feat_out = os.environ.get("FAKE_CODEX_FEATURES") or "\n".join([
+            "apps                                     stable             true",
+            "plugins                                  stable             true",
+            "hooks                                    stable             true",
+        ])
+        sys.stdout.write(feat_out)
+        if not feat_out.endswith("\n"):
+            sys.stdout.write("\n")
+    sys.exit(feat_exit)
+
 if args and args[0] == "sandbox":
     probe_log = os.environ.get("FAKE_CODEX_SANDBOX_LOG")
     if probe_log:
@@ -82,6 +109,10 @@ if command and not is_advisor:
         with open(os.environ["FAKE_CHILD_PID"], "w") as f:
             f.write(str(child.pid))
 
+if not is_advisor and os.environ.get("FAKE_SUBAGENT_EVENTS"):
+    for ev in json.loads(os.environ["FAKE_SUBAGENT_EVENTS"]):
+        emit(ev)
+
 if is_advisor and os.environ.get("FAKE_CODEX_DISALLOWED"):
     emit({"type": "item.started", "item": {"id": "item_bad", "type": os.environ["FAKE_CODEX_DISALLOWED"]}})
     time.sleep(30)
@@ -138,7 +169,9 @@ with open(log_path, "a") as f:
                         "spill": spill_info,
                         "start": started, "end": time.time()}) + "\n")
 
-if is_advisor and "Question:\n" in prompt:
+if os.environ.get("FAKE_CODEX_NO_DEFAULT_REPLY"):
+    pass
+elif is_advisor and "Question:\n" in prompt:
     question = prompt.split("Question:\n", 1)[-1].splitlines()[0]
     emit({"type": "item.completed", "item": {"id": "item_1", "type": "agent_message", "text": "Checking files."}})
     emit({"type": "item.completed", "item": {"id": "item_2", "type": "agent_message",

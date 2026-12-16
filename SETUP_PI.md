@@ -106,8 +106,8 @@ respecting any custom `PING_EXPERT_*_BIN` if set):
   requested `agy:<model>`) appears in `agy models` using a short timeout (for example,
   10 seconds via `python3` `subprocess.run(..., timeout=10)` so an unauthenticated `agy`
   cannot hang).
-- **`codex` (`codex --version`)**: 0.177.1+ tested for read-only Codex advisors (0.172.0+
-  for built-in `run_subagent`). Note that Pi-local `codex` subagents in Part B use Pi's
+- **`codex` (`codex --version`)**: 0.177.1 and 0.178.0 tested for read-only Codex advisors
+  (0.172.0 and 0.178.0 for built-in `run_subagent`). Note that Pi-local `codex` subagents in Part B use Pi's
   `openai-codex` auth, not the Codex CLI.
 
 If **none** of the three expert CLIs (`claude`, `agy`, `codex`) is available, stop and tell

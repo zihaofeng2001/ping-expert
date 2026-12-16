@@ -1,9 +1,9 @@
 # ping-expert
 
-Ask your coding agent to **ping an expert** — or let it ping automatically at key
-checkpoints — for independent, read-only peer reviews in parallel. No expert sees
-another's answer, and opinions come back in random order. Your main agent writes the
-code itself or delegates it to a **subagent**, checks the result, weighs or overrules
+Ask your coding agent to **ping an expert** — for a one-off question, a specific step, or
+across every key stage of a task — for independent, read-only peer reviews in parallel. No
+expert sees another's answer, and opinions come back in random order. Your main agent writes
+the code itself or delegates it to a **subagent**, checks the result, weighs or overrules
 the experts' takes, and tells you what it decided in its own words.
 
 | Main session | Install | Update | Who writes code when you delegate? |
@@ -171,8 +171,10 @@ In Pi, `codex` is the name of a [child Pi agent](docs/pi-setup/agents/codex.md) 
 
 In both workflows the **main session** calls `ask_expert` (`mcp__ping_expert__ask_expert`
 in Pi). The server attaches the checkout's Git status and diff. If the call returns a
-ticket, the main session collects the answers with `expert_reply`. On longer tasks,
-the main agent can also [ping at checkpoints](#pings-without-asking).
+ticket, the main session collects the answers with `expert_reply`. When you want experts
+involved across a whole task, ask your agent to involve experts for the task to engage
+[multi-stage checkpoints](#pings-without-asking) (or enable `PING_EXPERT_PROACTIVE=on` to
+ping automatically without asking).
 
 <a id="review-with-three-experts"></a>
 ### Default three-expert panel
@@ -226,11 +228,12 @@ sections below, "worker" refers to your main agent session calling `ping-expert`
 
 | Rule | How it is enforced |
 |---|---|
-| Advisors cannot write code | Hard for what they can change. Claude advisors start with `--tools "Read,Grep,Glob" --restricted` (no edit/shell tool exists, no user settings/hooks/plugins/skills, and file reads stay inside `workdir` and Claude's own neutral `cwd`). Antigravity advisors run with `--settings` deny rules for writing files, running commands and calling MCP servers. Codex advisors run with `-s read-only`, `approval_policy="never"`, `web_search="disabled"`, `--ignore-user-config`, `--ignore-rules`, `--ephemeral`, `--disable apps/plugins/hooks`, an isolated temp cwd outside the state dir, and fail-closed event-stream abort on any non-allowlisted item or MCP call. In standard mode (`mcp_servers={}`), only read-only sandboxed commands and empty built-in `codex` resource-listing calls are permitted (unlike Claude's `--restricted`, Codex read-only shell commands are not confined to `workdir`). When `PING_EXPERT_CODEX_ROFS` is active (`on`, or `auto` on restricted Linux hosts such as Ubuntu 24.04 AppArmor where `codex sandbox` / `bwrap` fails), `rofs` file tools (`read_file`, `list_dir`, `find_files`, `grep_files`, registered with `required=true`) are confined to `workdir` plus any turn-scoped diff spill file; shell tools (`shell_tool`, `unified_exec`) and `view_image` are disabled alongside `-s read-only` and fail-closed event-stream abort on any `command_execution`, `file_change`, or unauthorized MCP call. |
+| Advisors cannot write code | Hard for what they can change. Claude advisors start with `--tools "Read,Grep,Glob" --restricted` (no edit/shell tool exists, no user settings/hooks/plugins/skills, and file reads stay inside `workdir` and Claude's own neutral `cwd`). Antigravity advisors run with `--settings` deny rules for writing files, running commands and calling MCP servers. Codex advisors run with `-s read-only`, `approval_policy="never"`, `web_search="disabled"`, `--ignore-user-config`, `--ignore-rules`, `--ephemeral`, `--disable apps/plugins/hooks` (plus any supported optional flags discovered via `codex features list`, such as `view_image`, `image_generation`, `goals`, `sleep_tool`, `browser_use`, `computer_use`, `multi_agent`, `multi_agent_v2`; if the feature probe fails or returns unparseable output, it is not cached and Code Mode `tool_call` items fail closed), an isolated temp cwd outside the state dir, and fail-closed event-stream abort on any non-allowlisted item, `tool_call` (only Code Mode `exec`/`wait` are permitted when the feature probe succeeds), or MCP call. In standard mode (`mcp_servers={}`), only read-only sandboxed commands and empty built-in `codex` resource-listing calls are permitted (unlike Claude's `--restricted`, Codex read-only shell commands are not confined to `workdir`). When `PING_EXPERT_CODEX_ROFS` is active (`on`, or `auto` on restricted Linux hosts such as Ubuntu 24.04 AppArmor where `codex sandbox` / `bwrap` fails), `rofs` file tools (`read_file`, `list_dir`, `find_files`, `grep_files`, registered with `required=true`) are confined to `workdir` plus any turn-scoped diff spill file; shell tools (`shell_tool`, `unified_exec`) and `view_image` are disabled alongside `-s read-only` and fail-closed event-stream abort on any `command_execution`, `file_change`, or unauthorized MCP call. |
+| Astra stays focused on code-related tasks | Soft by default. The server instructions, tool description, rules file, and Pi extension instruct agents to omit Astra with `exclude: ["astra"]` (or `--exclude astra`) on non-code tasks when using the configured panel, unless explicitly requested. For permanently non-code repositories, `ping-expert set-advisors` removes Astra from the repository's default panel (explicit one-off `advisors` selectors remain available if requested). |
 | [Default advisors per repository](#choose-the-advisors) | Hard. Every client uses the repository of the requested `workdir`. Set a panel once with `ping-expert set-advisors` and all linked worktrees share it. |
 | Parallel peer panel with no rank or ordering bias | Hard for parallel dispatch, isolation, and random order. Every active advisor receives the same question in parallel, sees only its own answer, and returns in random order; `caller_model` skips same-family peers across all backends (auto-filled in Pi; rule-driven in other clients). |
 | Persistent Claude memory per repository and model | Hard. Each Claude model in the panel keeps one Claude Code session per repository (worktrees share it; per-model file locks let different Claude models answer in parallel). A worker that names its thread asks on a [branch](#branches) of that session instead. Antigravity and Codex advisors are stateless. |
-| The worker pings on its own at checkpoints | Soft. The checkpoints are in the server's MCP instructions, in the tool description, and in the rules file (or, in Pi, the extension's system prompt). The worker model decides when one applies; nothing forces it. |
+| The worker pings only when asked (or proactively if `PING_EXPERT_PROACTIVE=on`) | Soft. The request-scoped stages (or proactive checkpoints when `PING_EXPERT_PROACTIVE=on`) live in the server's MCP instructions, in the tool description, and in the rules file (or, in Pi, the extension's system prompt). The worker model follows them; nothing forces it. |
 | You never read the advisors' raw output | By design. Advisors have no interface. Their answers go to the worker and to a local log file. |
 | The advisors see the uncommitted work | Hard. `ping-expert` runs `git status` and `git diff HEAD` in the worker's checkout once per ping (prioritizing pointed `paths`, source, tests, docs, then generated/asset files, up to `PING_EXPERT_DIFF_LIMIT`, with a temporary full-diff file and line index when truncated) and attaches the result to every peer, so it does not depend on the worker. |
 | The worker may overrule any advisor and must rewrite their takes with per-advisor attribution; when it overrules, it must name the risk raised and say why it does not hold | Soft. This is an instruction in the server's MCP instructions, in the tool description and after every answer (grouping shared consensus and calling out each advisor's distinct points by model name). The worker model follows it; nothing forces it. |
@@ -245,9 +248,9 @@ sections below, "worker" refers to your main agent session calling `ping-expert`
   - [Claude Code](https://code.claude.com/docs) CLI (`claude` on your `PATH`; must know
     `--restricted`; 2.1.332 tested) for `claude:` experts.
   - Antigravity CLI (`agy` on your `PATH`; 1.5.22 tested) for `agy:` experts.
-  - [Codex](https://github.com/openai/codex) CLI (`codex` on your `PATH`; 0.177.1 tested
-    for read-only Codex experts, 0.172.0 for built-in `run_subagent`) for `codex:` experts
-    and built-in coding subagents.
+  - [Codex](https://github.com/openai/codex) CLI (`codex` on your `PATH`; 0.177.1 and 0.178.0
+    tested for read-only Codex experts, 0.172.0 and 0.178.0 for built-in `run_subagent`) for
+    `codex:` experts and built-in coding subagents.
 - For the Pi package extension only: Pi with built-in MCP support (`pi` on your `PATH`;
   1.9.0+ for core reviews, 1.10.0+ and Node 22.19+ for the full Part B Codex companion
   stack; 1.10.0 is the version tested) and `python3` on your `PATH`.
@@ -454,6 +457,7 @@ Code.
 | Branches, Claude Code 2.1.333 with Claude Haiku, called from a shell | Two named threads asked in the same second. Both answered from what the shared advisor had been told before. One of them then read the other's exchange from its file, and the next ping to the shared advisor named both threads. |
 | A second advisor, Antigravity CLI 1.5.22 with Gemini 4 Carbon (High), called from a shell | One ping returned both opinions after 124 s; Claude Haiku had answered after 8 s. Asked to create a file, Carbon reported that `write_file` was refused, and the checkout was unchanged. In separate headless runs with Carbon (Low), the deny rules stopped file writes, commands in and outside the sandbox, and a subagent's write; without them all of these went through. An `unsandboxed(*)` deny rule alone did not stop a command outside the sandbox. |
 | Read-only Codex advisor, Codex CLI 0.177.1 with GPT-6.3-Astra (`max`) on macOS, called from a shell | One ping with `PING_EXPERT_SECOND=codex:gpt-6.3-astra:max` returned both Claude and GPT-6.3-Astra (`max`) opinions with `file:line` evidence from an isolated temp directory. In separate macOS probes against `codex exec -s read-only --ignore-user-config --ignore-rules --ephemeral --disable apps --disable plugins --disable hooks -c 'mcp_servers={}'`, both `apply_patch` and shell writes to `/tmp` were blocked, project `AGENTS.md` and `.codex/config.toml` canaries were ignored, and the 355 remote app tools were not loaded. (Linux sandbox behaviour is untested.) |
+| Read-only Codex advisor & subagent resume, Codex CLI 0.178.0 with GPT-6.3-Astra on macOS, called from a shell | Standard mode (`low` and `max`) and `PING_EXPERT_CODEX_ROFS=on` (`low`) returned `file:line` answers through Code Mode (`tool_call` `exec`/`wait`) after probing `codex features list` to disable optional Code Mode tools (`view_image`, `image_generation`, `goals`, `sleep_tool`, `browser_use`, `computer_use`). In live probes, `apply_patch` was rejected by `-s read-only`, `collaboration.*` tools were not exposed inside Code Mode `tools.*` (only as direct tools emitting `tool_call`, e.g. `collaborationlist_agents`, which unit tests verify aborts fail-closed), and `codex exec` + `codex exec resume` succeeded cleanly. |
 | Swarms, Antigravity CLI 1.5.20 with Gemini 4 Carbon, headless | In four small swarms the coordinator had the MCP tools and no worker had them; the workers did have the rules file. A worker's shell `ask` command failed inside the terminal sandbox and worked outside it. A worker in a `share` workspace and one in the coordinator's checkout reached the same advisor. These runs used version 0.3.0 (before the rename to `ping-expert`): no swarm has been run with branches yet. |
 
 </details>
@@ -490,32 +494,39 @@ line numbers so advisors can read missing hunks directly. The worker only has to
 `workdir`, which the tool marks as required. Test output and anything else that is not in the
 files still has to go in `context`.
 
-### Pings without asking
+### Opt-in checkpoints (default) and proactive mode
 
-On a longer task the worker does not wait for you. It is told to ping on its own at four
-checkpoints:
+<a id="pings-without-asking"></a>
 
-| Checkpoint | When |
+By default (`PING_EXPERT_PROACTIVE=off`), the worker **never pings experts unprompted** —
+whatever the size or risk of the task, if you do not ask for experts it executes directly.
+When you do ask, the rules separate two scopes:
+
+- **One question or named point** (for example *"ask an expert about X"* or *"implement X,
+  then ping an expert on the diff"*): pings **only at that requested point**.
+- **Whole-task expert involvement** (for example *"ping experts for this task"* or
+  *"让专家参与这个任务"*): engages experts across the task's key stages without stopping
+  to ask again between stages (and ends when that task finishes):
+
+| Stage | When |
 |---|---|
-| Plan | Before it commits to a plan or design that spans several files or is hard to change later. |
-| Doubt | When it is choosing between approaches and the evidence does not settle it, when a second attempt at the same failure has not fixed it, or when it is about to rely on something about the code that it could not verify. |
+| Plan | Before committing to a design or approach. |
+| Doubt | Whenever evidence does not settle an approach, a second fix attempt fails, or the worker is about to rely on something unverified. |
 | Risk | Before a step that is hard to undo or costly to get wrong: deleting or migrating data, changing a public interface or schema, security, permissions, concurrency, money, or anything that deploys. |
-| Done | Before it reports a task as done that took many steps or changed several files. With subagents: once, on the combined result. |
+| Done | After verification, before reporting the task finished (with subagents: once on the combined result rather than once per subagent; after fixing Done findings, re-ping only if the design changed). |
 
-It is also told what not to do: no ping for small, mechanical or easily reverted
-changes, all open questions in one ping, and no stopping to ask you first. In its report
-it says that it pinged, what the advisor raised, and what it did about it.
-
-The list is yours to change. It is in your rules file, between the `ping-expert`
-markers; edit it there to say what counts as important in your work, for example
-"before any change under `billing/`". To go back to pings only when you ask, set
-`PING_EXPERT_PROACTIVE=off` and delete the checkpoint rules from your rules file. (In Pi,
-setting `PING_EXPERT_PROACTIVE` to `off` or `false` in `ping-expert.json` automatically
-omits the checkpoint rules from the system prompt.)
+The rules live in [GEMINI.sample.md](GEMINI.sample.md) (between the `ping-expert` markers
+in `~/.gemini/GEMINI.md`) and in Pi's extension prompt. To switch back to **automatic
+proactive checkpoints** without asking on every longer task, set
+`PING_EXPERT_PROACTIVE=on` (in your MCP env or `~/.pi/agent/ping-expert.json`; shell env
+takes precedence, and `ping-expert status` shows the active setting and source). Existing
+`agy` users upgrading from an earlier install keep their previous `~/.gemini/GEMINI.md`
+rules until they re-run `SETUP.md`, while Pi users pick up the new `off` default on
+package update.
 
 Each ping queries every active peer advisor in parallel and typically takes a minute or
-more (as long as the slowest active peer). More checkpoints mean more waiting and more
-usage across your configured backends.
+more (as long as the slowest active peer). More stages mean more waiting and more usage
+across your configured backends.
 
 ### Tools
 
@@ -583,7 +594,13 @@ Every ping, from `ask_expert` or from `ping-expert ask`, then does this:
   `["codex:gpt-6.3-astra:max"]`) for a one-off advisor outside the repository panel.
   Explicitly selected `advisors` bypass same-family skipping. To omit specific advisor(s)
   or backends from the repository's panel while keeping same-family skipping on the rest,
-  pass `exclude` (for example `exclude: ["astra"]`) or `--exclude astra`. (Legacy
+  pass `exclude` (for example `exclude: ["astra"]` on non-code tasks) or `--exclude astra`.
+  Known default advisors/backends that are already absent from the repository's panel are
+  ignored (unknown typos still error). By default, worker instructions keep Astra focused on
+  code-related tasks and omit it via `exclude: ["astra"]` on non-code tasks unless explicitly
+  requested; for permanently non-code repositories, `ping-expert set-advisors` removes Astra
+  from the repository's default panel (explicit one-off `advisors` selectors remain available
+  when requested). (Legacy
   `--model`, `--effort`, `skip_second`, and `--no-second` remain accepted as hidden
   compatibility shims.)
 
@@ -592,7 +609,7 @@ How the three backends compare:
 | | Claude (`claude:`) | Antigravity (`agy:`) | Codex (`codex:`) |
 |---|---|---|---|
 | Run by | Claude Code (`claude -p`) | Antigravity CLI (`agy --print`) | Codex CLI (`codex exec -s read-only`) |
-| Read-only | No tool that writes exists in its session (`--restricted`) | Deny rules (`--settings`) block file writes, commands and MCP servers | Read-only sandbox (`-s read-only`, `approval_policy="never"`, `web_search="disabled"`), isolated temp cwd outside the state dir, `--ignore-user-config`, `--ignore-rules`, `--ephemeral`, `--disable apps/plugins/hooks`, and fail-closed event-stream abort on any non-allowlisted item or MCP call. Standard mode uses `mcp_servers={}` (allowing only empty built-in `codex` resource-listing calls); `rofs` mode (`PING_EXPERT_CODEX_ROFS`) also disables `shell_tool`, `unified_exec`, and `view_image`, and exposes only the internal read-only `rofs` MCP server (`required=true`) |
+| Read-only | No tool that writes exists in its session (`--restricted`) | Deny rules (`--settings`) block file writes, commands and MCP servers | Read-only sandbox (`-s read-only`, `approval_policy="never"`, `web_search="disabled"`), isolated temp cwd outside the state dir, `--ignore-user-config`, `--ignore-rules`, `--ephemeral`, `--disable apps/plugins/hooks` (plus supported optional features probed via `codex features list` such as `view_image`, `image_generation`, `goals`, `sleep_tool`, `browser_use`, `computer_use`, `multi_agent`), and fail-closed event-stream abort on any non-allowlisted item, `tool_call` (only Code Mode `exec`/`wait` are permitted), or MCP call. Standard mode uses `mcp_servers={}` (allowing only empty built-in `codex` resource-listing calls); `rofs` mode (`PING_EXPERT_CODEX_ROFS`) also disables `shell_tool`, `unified_exec`, and `view_image`, and exposes only the internal read-only `rofs` MCP server (`required=true`) |
 | Finds code | Reads and searches inside `workdir` | Reads files by path only (tracked file list attached) | Standard mode: reads and searches via read-only commands (tracked file list attached; reads are not restricted to `workdir`). `rofs` mode: inspects files via read-only `rofs` MCP tools (`read_file`, `list_dir`, `find_files`, `grep_files`) confined to `workdir` plus any turn-scoped diff spill file |
 | Memory | One persistent session per repository and model, plus branches | None: every ping starts new | None: every ping starts new (`--ephemeral`) |
 | Usage | Your Claude usage | Gemini quota of your Antigravity account | Your Codex usage (`PING_EXPERT_CODEX_FAST=on` uses Codex's fast tier on every ping for faster `max`-effort answers; set `off` to disable) |
@@ -673,11 +690,13 @@ the worker must run it outside the sandbox. To allow that once, add `"command(pi
 to `permissions.allow` in `~/.gemini/antigravity-cli/settings.json`. Every agent can then
 run `ping-expert` outside the sandbox without asking you. The quick setup adds the rule.
 
-With the sample rules:
+With the sample rules (default opt-in mode):
 
-- The coordinator pings the shared advisor twice: on the split, before it adds workers,
-  and on the combined result.
-- A worker pings on its own branch, and only at the Doubt and Risk checkpoints.
+- The coordinator pings the shared advisor (on the split before adding workers, and on
+  the combined result) **only when you asked to involve experts for the swarm**, and
+  explicitly authorizes workers in each worker's `brief`.
+- A worker pings on its own branch at Doubt and Risk stages **only when its `brief`
+  explicitly authorizes `ping-expert ask`** (zero shell pings otherwise).
 - Nobody posts an advisor's answer on the swarm's board.
 
 Workers with a `share` or `branch` workspace work in git worktrees of your repository, so
@@ -873,7 +892,7 @@ server defaults with environment variables. Pi also accepts them in
 | `PING_EXPERT_TOOLS` | `Read,Grep,Glob` | Claude advisor tools. Only `Read`, `Grep`, `Glob`, `WebSearch` and `WebFetch` are accepted. The two web tools cannot change files, but a prompt injection in your code could use them to send code out in a URL. |
 | `PING_EXPERT_MODEL` / `PING_EXPERT_EFFORT` / `PING_EXPERT_SECOND` | legacy fallback | Used only when `PING_EXPERT_ADVISORS` is unset; setting any of them switches unmapped repositories from the three-expert default to legacy `claude:<model>:<effort>` (+ optional `PING_EXPERT_SECOND`) mode for backwards compatibility with `0.7.0` configs. |
 | `PING_EXPERT_AGY_BIN` | `agy` | Path of the Antigravity CLI, for `agy:` advisors. |
-| `PING_EXPERT_PROACTIVE` | `on` | `on` tells the worker to ping on its own at the checkpoints. `off` leaves pings to your request. |
+| `PING_EXPERT_PROACTIVE` | `off` | `off` (default) never pings unprompted: one question or named point pings once, while asking to involve experts for a task engages Plan/Doubt/Risk/Done stages. `on` restores automatic unprompted checkpoints on longer tasks. Resolved from process env first, then `~/.pi/agent/ping-expert.json`, then `off`. |
 | `PING_EXPERT_WAIT` | `50` (`150` in Pi) | Seconds a tool call blocks before it returns a ticket. Raise it if your client allows long tool calls, and keep it below the client's own limit. |
 | `PING_EXPERT_DIFF_LIMIT` | `80000` | Maximum characters of uncommitted `git status`, stat summary, and prioritized `git diff HEAD` attached inline to one ping (positive integer). When a diff exceeds this limit, a temporary full-diff spill file (whole chunks up to 2 MB; raw diffs over 10 MB fall back to `--stat` only) with line ranges is provided to each advisor for that turn. |
 | `PING_EXPERT_TIMEOUT` | `1800` | Seconds before one advisor call or one subagent run is abandoned. `0` means no limit. |
@@ -928,8 +947,13 @@ Each agent session starts its own `ping-expert` process. A ping does this:
    - `agy:` runs `agy --print` from a neutral directory with `--settings` deny rules for
      writes, commands, and MCP servers.
    - `codex:` runs `codex exec -s read-only` from an isolated temp directory outside the
-     state dir with `--ignore-user-config --ignore-rules --ephemeral --disable apps/plugins/hooks`,
-     `web_search="disabled"`, and a fail-closed event-stream item/MCP allowlist. Standard mode
+     state dir with `--ignore-user-config --ignore-rules --ephemeral --disable apps/plugins/hooks`
+     (plus supported optional feature flags discovered via `codex features list`, such as
+     `view_image`, `image_generation`, `goals`, `sleep_tool`, `browser_use`, `computer_use`,
+     and `multi_agent`; if that probe fails it is not cached and Code Mode `tool_call` fails
+     closed), `web_search="disabled"`, and a fail-closed event-stream item/`tool_call`/MCP
+     allowlist (only Code Mode `exec`/`wait` `tool_call` items are permitted when the feature
+     probe succeeds). Standard mode
      uses `mcp_servers={}` (permitting only empty built-in `codex` resource-listing probes);
      when `PING_EXPERT_CODEX_ROFS` is active, it also disables `shell_tool`, `unified_exec`,
      and `view_image`, attaches the internal read-only `rofs` MCP server (`required=true`),

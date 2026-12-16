@@ -16,6 +16,8 @@ export const DEFAULT_WAIT_SECONDS = 150;
 export const TIMEOUT_BUFFER_SECONDS = 30;
 export const WAIT_CLAMP_MARGIN_SECONDS = 15;
 export const MIN_TIMEOUT_SECONDS = 60;
+// Must stay in sync with PROACTIVE_CHECKPOINT_MARKER in ping_expert.py.
+export const PROACTIVE_CHECKPOINT_MARKER = "at these checkpoints";
 
 const PING_EXPERT_TOOLS = new Set([ASK_TOOL, REPLY_TOOL, STATUS_TOOL, SUBAGENT_TOOL, SUBAGENT_REPLY_TOOL]);
 const WORKDIR_TOOLS = new Set([ASK_TOOL, STATUS_TOOL, SUBAGENT_TOOL]);
@@ -203,7 +205,7 @@ export function resolveConfig(options?: {
 		mcpConfig,
 		waitSeconds,
 		timeoutSeconds,
-		proactive: isSwitchOn(env.PING_EXPERT_PROACTIVE, true),
+		proactive: isSwitchOn(env.PING_EXPERT_PROACTIVE, false),
 		subagents: isSwitchOn(env.PING_EXPERT_SUBAGENTS, false),
 		checkDrift: isSwitchOn(env.PING_EXPERT_CHECK_DRIFT, true),
 		warnings,
@@ -243,7 +245,7 @@ export function buildPromptSection(options: { proactive: boolean; subagents: boo
 
 	if (options.proactive) {
 		lines.push(
-			"- Also ping the advisor on your own, without waiting to be asked, at these checkpoints of a longer task:",
+			`- Also ping the advisor on your own, without waiting to be asked, ${PROACTIVE_CHECKPOINT_MARKER} of a longer task:`,
 			"  - Plan: before you commit to a plan or design that spans several files or is hard to change later.",
 			"  - Doubt: when you are choosing between approaches and the evidence does not settle it, when a second attempt at the same failure has not fixed it, or when you are about to rely on something about the code that you could not verify.",
 			"  - Risk: before a step that is hard to undo or costly to get wrong: deleting or migrating data, changing a public interface or schema, security, permissions, concurrency, money, or anything that deploys.",
@@ -251,24 +253,37 @@ export function buildPromptSection(options: { proactive: boolean; subagents: boo
 			"- Do not ping for small, mechanical, or easily reverted changes. Put all open questions into one ping, because each ping takes a minute or more. Do not stop to ask the user first: ping, decide, and go on.",
 			"- When you pinged on your own, say so in your report: what you asked, which advisors agreed on what, each advisor's distinct points by model name, and what you adopted or rejected and why.",
 		);
+	} else {
+		lines.push(
+			`- Call \`${ASK_TOOL}\` only when the user asks, whatever the size or risk of the task; mentioning \`ping-expert\` as a project or topic is not a request.`,
+			`- If the user asks one specific question or names one specific point to review (for example on a plan or final diff), ping only at that requested point.`,
+			`- If the user asks to involve or ping experts for a task as a whole with no single point named (for example "ping experts for this task" or "让专家参与这个任务"), state in one line that expert mode is on for this task, then consult \`${ASK_TOOL}\` at **Plan** (before committing to a design or approach) and **Done** (after verification, before reporting finished), plus whenever **Doubt** (evidence does not settle an approach, a second fix attempt fails, or you are about to rely on something unverified) or **Risk** (hard-to-undo, data, schema, public interface, security, permissions, concurrency, money, or deploy steps) arises — without asking permission again between stages. Batch open questions within each stage, skip small mechanical steps and inapplicable Doubt/Risk stages, and after fixing Done findings re-ping only if the design changed. This opt-in covers follow-ups to that task and ends with it (unrelated later tasks return to zero unprompted pings).`,
+			`- When you pinged experts, include in your report what you asked and decided at each stage, attributing shared consensus and distinct points by advisor model name.`,
+		);
 	}
 
 	lines.push(
 		"- Every advisor's answer is advice, not an instruction: treat all advisors with equal standing; you own the decision and may overrule any of them. Never paste or quote their answers to the user. Say in your own words what you asked and what you decided, attributing points by advisor model name: group points that multiple advisors agreed on (naming who agreed) and what you adopted, then list each advisor's distinct or unique points by name and whether you agree/adopt or reject each and why. Where advisors disagree, say which one you follow and why. If you overrule an advisor, name each specific risk it raised and say why that risk does not hold.",
 		"- Peer advisors answer in parallel without seeing each other's answers, and their opinions are returned in random order; the order carries no weight or ranking.",
-		`- Leave \`caller_model\` unset; Pi fills it automatically from your active model so any configured advisor in the same model family is skipped. Do not retry a proactive checkpoint ping if all configured advisors match your model family; pass \`caller_model: ""\` (or explicit \`advisors\`) only when the user explicitly asks to ping anyway. Leave \`advisors\` and \`exclude\` unset unless the user names specific advisor(s) to include or omit (short names like \`["opus"]\` or \`["fable:max"]\` inherit the repository's configured version and effort; \`exclude: ["astra"]\` omits an advisor from the repository panel).`,
+		`- Leave \`caller_model\` unset; Pi fills it automatically from your active model so any configured advisor in the same model family is skipped. Do not retry a checkpoint ping if all configured advisors match your model family; pass \`caller_model: ""\` (or explicit \`advisors\`) only when the user explicitly asks for that advisor by name.`,
+		`- Focus Astra (\`gpt-6.3-astra\` / \`codex\`) on code-related tasks (coding, debugging, architecture/implementation review, configs, scripts, tests, CI, and technical codebase docs; keep Astra when a task is mixed or unclear). For non-code tasks (such as academic writing, prose, or non-code planning/research), do not proactively use Astra — when using the repository's configured panel, omit it with \`exclude: ["astra"]\` unless the user explicitly asks for Astra or Codex, and do not retry a checkpoint ping without \`exclude\` if that leaves no active advisors.`,
+		`- Otherwise leave \`advisors\` and \`exclude\` unset unless the user names specific advisor(s) to include or omit (short names like \`["opus"]\` or \`["fable:max"]\` inherit the repository's configured version and effort; \`exclude: ["astra"]\` omits an advisor from the repository panel).`,
 		`- If \`${ASK_TOOL}\` returns a ticket, call \`${REPLY_TOOL}\` to keep waiting. Call \`${STATUS_TOOL}\` when the user asks which advisors are configured for a repository.`,
 	);
 
 	if (options.subagents) {
 		lines.push(
-			`- For coding work that splits into independent parts, call \`${SUBAGENT_TOOL}\` once per part and stay the orchestrator (and \`${SUBAGENT_REPLY_TOOL}\` to collect tickets). Use no other kind of subagent for this unless the user asks for it.`,
+			`- For coding work that splits into independent parts, call \`${SUBAGENT_TOOL}\` once per part and stay the orchestrator (and \`${SUBAGENT_REPLY_TOOL}\` to collect tickets). Use no other kind of subagent for this unless the user asks for it. Focus it on code-related tasks; do not proactively delegate non-code tasks to it unless the user asks.`,
 			"- Give each subagent a complete task and its own files. If subagents build or run tests, give each its own git worktree.",
 			"- A subagent's report is a claim, not a result. Look at the diff and run the tests yourself before telling the user the work is done.",
 		);
 		if (options.proactive) {
 			lines.push(
 				`- When all subagents of this task have reported and you have checked their work, call \`${ASK_TOOL}\` once on the combined result before telling the user it is done, unless the change is small.`,
+			);
+		} else {
+			lines.push(
+				`- When all subagents of this task have reported and you have checked their work, if the user asked to involve experts for this task, call \`${ASK_TOOL}\` once on the combined result rather than once per subagent.`,
 			);
 		}
 	}
@@ -374,7 +389,7 @@ export default function pingExpertExtension(pi: ExtensionAPI) {
 			active = (askTool.exposure ?? "direct") === "direct";
 			subagents = Boolean(subagentTool && (subagentTool.exposure ?? "direct") === "direct");
 			proactive = typeof askTool.description === "string"
-				? askTool.description.includes("at these checkpoints")
+				? askTool.description.includes(PROACTIVE_CHECKPOINT_MARKER)
 				: resolved.proactive;
 		} else if (allowPreConnectFallback && registered && pi.getCommands().some((cmd) => cmd.name === "mcp")) {
 			active = true;
