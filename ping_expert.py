@@ -42,7 +42,7 @@ THREAD_LOCKS = {}  # stands in for flock where there is none
 RUNNING = set()  # Claude and Codex processes this process is waiting for
 STOPPING = threading.Event()
 
-__version__ = "0.9.0"
+__version__ = "0.10.0"
 
 READ_ONLY_TOOLS = ("Read", "Grep", "Glob", "WebSearch", "WebFetch")
 PROTOCOL_VERSIONS = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")
